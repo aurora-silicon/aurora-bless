@@ -315,10 +315,8 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("brightness"), "100
-").unwrap();
-        std::fs::write(dir.join("max_brightness"), "525
-").unwrap();
+        std::fs::write(dir.join("brightness"), "100\n").unwrap();
+        std::fs::write(dir.join("max_brightness"), "525\n").unwrap();
         let bl = Backlight::at(dir.clone());
         let args = Args {
             device: dir.join("nvram"),

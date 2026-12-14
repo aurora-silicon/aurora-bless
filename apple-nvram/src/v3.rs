@@ -171,7 +171,7 @@ impl<'a> crate::Nvram<'a> for Nvram<'a> {
                 .map_err(|e| Error::ApplyError(e))?;
         } else {
             // must only clone 0x7F variables to the next partition
-            let cloned = ap.clone_active();
+            let cloned = ap.clone_active()?;
             // we could still have too many active variables: check against the
             // declared store size before erasing the target bank or mutating state
             if cloned.total_used() > cloned.header.size() {
@@ -384,10 +384,15 @@ impl<'a> Partition<'a> {
         self.values.iter().filter(|v| v.header.state == VAR_ADDED)
     }
 
-    fn clone_active(&self) -> Partition<'a> {
+    fn clone_active(&self) -> crate::Result<Partition<'a>> {
         let mut header = self.header.clone();
-        header.generation = header.generation.wrapping_add(1);
-        Partition {
+        header.generation = header.generation.checked_add(1).ok_or_else(|| {
+            Error::ApplyError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "NVRAM v3 generation counter reached u32::MAX; refusing rollover",
+            ))
+        })?;
+        Ok(Partition {
             header,
             values: self
                 .values
@@ -401,7 +406,7 @@ impl<'a> Partition<'a> {
                 })
                 .collect(),
             empty_region_end: self.header.size(),
-        }
+        })
     }
 }
 
@@ -1196,12 +1201,50 @@ mod tests {
     }
 
     #[test]
-    fn test_generation_wraparound_on_rollover() -> crate::Result<()> {
+    fn test_generation_overflow_refuses_rollover_without_touching_nor() -> crate::Result<()> {
+        struct RecordingWriter {
+            data: Vec<u8>,
+            erased: bool,
+            written: bool,
+        }
+        impl NvramWriter for RecordingWriter {
+            fn erase_if_needed(&mut self, offset: u32, size: usize) -> std::io::Result<()> {
+                self.erased = true;
+                self.data[offset as usize..offset as usize + size].fill(0xff);
+                Ok(())
+            }
+            fn write_all(&mut self, offset: u32, buf: &[u8]) -> std::io::Result<()> {
+                self.written = true;
+                self.data[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+        }
+
         let mut data = empty_nvram(2);
         data[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-        let nv = Nvram::parse(&data)?;
-        let cloned = nv.active_part().clone_active();
-        assert_eq!(cloned.generation(), 0);
+        // Place a non-0xFF sentinel near the start of bank 0 so inserting a
+        // variable forces a bank rollover to bank 1.
+        data[STORE_HEADER_SIZE + 8] = 0x00;
+        let orig = data.clone();
+        let mut nv = Nvram::parse(&data)?;
+        nv.active_part_mut()
+            .insert_variable(b"boot-test", Cow::Borrowed(b"val"), VarType::Common);
+
+        let mut writer = RecordingWriter {
+            data: orig.clone(),
+            erased: false,
+            written: false,
+        };
+        let err = nv
+            .apply(&mut writer)
+            .expect_err("u32::MAX generation rollover must fail instead of wrapping to 0");
+        assert!(matches!(err, Error::ApplyError(_)), "{err:?}");
+        assert!(!writer.erased, "NOR must not be erased on generation overflow");
+        assert!(!writer.written, "NOR must not be written on generation overflow");
+        assert_eq!(writer.data, orig);
+        let reparsed = Nvram::parse(&writer.data)?;
+        assert_eq!(reparsed.active, 0);
+        assert_eq!(reparsed.active_part().generation(), u32::MAX);
         Ok(())
     }
 }
