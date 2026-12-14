@@ -441,7 +441,8 @@ impl<'a> crate::Nvram<'a> for Nvram<'a> {
     fn prepare_for_write(&mut self) {
         let inactive = 1 - self.active;
         self.partitions[inactive] = self.partitions[self.active].clone();
-        self.partitions[inactive].generation += 1;
+        self.partitions[inactive].generation =
+            self.partitions[inactive].generation.wrapping_add(1);
         self.active = inactive;
     }
     // fn active_part(&self) -> &Partition<'a> {
@@ -678,5 +679,13 @@ mod tests {
                 .as_ref(),
             b"d"
         );
+    }
+
+    #[test]
+    fn test_prepare_for_write_wraps_u32_max_generation() {
+        let data = bank(u32::MAX);
+        let mut nv = Nvram::parse(&data).unwrap();
+        crate::Nvram::prepare_for_write(&mut nv);
+        assert_eq!(nv.partitions[nv.active].generation, 0);
     }
 }
