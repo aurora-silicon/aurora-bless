@@ -489,6 +489,10 @@ pub struct StoreHeader<'a> {
 
 impl<'a> StoreHeader<'a> {
     fn parse(nvr: &[u8]) -> Result<StoreHeader<'_>> {
+        Self::parse_with_limit(nvr, nvr.len())
+    }
+
+    fn parse_with_limit(nvr: &[u8], limit: usize) -> Result<StoreHeader<'_>> {
         if nvr.len() < STORE_HEADER_SIZE {
             return Err(V3Error::ParseError);
         }
@@ -501,7 +505,7 @@ impl<'a> StoreHeader<'a> {
         let system_size = u32::from_le_bytes(nvr[16..20].try_into().unwrap());
         let common_size = u32::from_le_bytes(nvr[20..24].try_into().unwrap());
 
-        if (size as usize) < STORE_HEADER_SIZE || size as usize > nvr.len() {
+        if (size as usize) < STORE_HEADER_SIZE || size as usize > limit {
             return Err(V3Error::ParseError);
         }
         if name != VARIABLE_STORE_SIGNATURE {
@@ -645,6 +649,101 @@ impl<'a> VarHeader<'a> {
         v.extend_from_slice(self.guid);
         v.extend_from_slice(&self.crc.to_le_bytes());
     }
+}
+
+
+const READ_CHUNK_SIZE: usize = 4096;
+
+/// Read only the active v3 partition from a seekable NVRAM image or MTD device.
+///
+/// Scans each 64 KiB bank's 24-byte `StoreHeader`, tries valid banks in
+/// descending generation order (lowest index breaks ties, matching
+/// `Nvram::parse`), and streams only the used prefix of the winning bank in
+/// 4 KiB chunks, stopping at the first empty or invalid variable header.
+/// Returns a single 64 KiB `Vec<u8>` (with unread trailing space padded to
+/// `0xFF`) that `nvram_parse()` parses identically for read-only lookups.
+pub(crate) fn read_active_partition<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    total_len: u64,
+) -> std::io::Result<Option<Vec<u8>>> {
+    if total_len < PARTITION_SIZE as u64 || total_len % PARTITION_SIZE as u64 != 0 {
+        return Ok(None);
+    }
+    let bank_count = (total_len / PARTITION_SIZE as u64) as usize;
+    let mut candidates: Vec<(u32, usize, usize)> = Vec::new();
+    let mut hdr_buf = [0u8; STORE_HEADER_SIZE];
+
+    for idx in 0..bank_count {
+        r.seek(std::io::SeekFrom::Start((idx * PARTITION_SIZE) as u64))?;
+        r.read_exact(&mut hdr_buf)?;
+        if let Ok(hdr) = StoreHeader::parse_with_limit(&hdr_buf, PARTITION_SIZE) {
+            candidates.push((hdr.generation, idx, hdr.size()));
+        }
+    }
+
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    // Match Nvram::parse: highest generation wins; earlier bank index breaks ties.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    for &(_gen, idx, store_size) in &candidates {
+        let mut buf = vec![0xFFu8; PARTITION_SIZE];
+        let mut loaded = 0usize;
+        r.seek(std::io::SeekFrom::Start((idx * PARTITION_SIZE) as u64))?;
+
+        let read_to = |r: &mut R, buf: &mut [u8], loaded: &mut usize, need: usize| -> std::io::Result<()> {
+            while *loaded < need {
+                let step = READ_CHUNK_SIZE.min(store_size - *loaded);
+                r.read_exact(&mut buf[*loaded..*loaded + step])?;
+                *loaded += step;
+            }
+            Ok(())
+        };
+
+        read_to(r, &mut buf, &mut loaded, STORE_HEADER_SIZE)?;
+
+        let mut offset = STORE_HEADER_SIZE;
+        let mut corrupt = false;
+
+        while offset + VAR_HEADER_SIZE < store_size {
+            read_to(r, &mut buf, &mut loaded, offset + VAR_HEADER_SIZE)?;
+            let mut empty = true;
+            for i in 0..VAR_HEADER_SIZE {
+                if buf[offset + i] != 0 && buf[offset + i] != 0xFF {
+                    empty = false;
+                    break;
+                }
+            }
+            if empty {
+                break;
+            }
+
+            let (name_size, data_size, crc) = {
+                let Ok(v_header) = VarHeader::parse(&buf[offset..store_size]) else {
+                    break;
+                };
+                (v_header.name_size as usize, v_header.data_size as usize, v_header.crc)
+            };
+            let var_size = VAR_HEADER_SIZE + name_size + data_size;
+            read_to(r, &mut buf, &mut loaded, offset + var_size)?;
+
+            let v_begin = offset + VAR_HEADER_SIZE + name_size;
+            let v_end = v_begin + data_size;
+            if crc32fast::hash(&buf[v_begin..v_end]) != crc {
+                corrupt = true;
+                break;
+            }
+            offset += var_size;
+        }
+
+        if !corrupt && Partition::parse(&buf).is_ok() {
+            return Ok(Some(buf));
+        }
+    }
+
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -1247,4 +1346,99 @@ mod tests {
         assert_eq!(reparsed.active_part().generation(), u32::MAX);
         Ok(())
     }
+    struct CountingReader {
+        inner: std::io::Cursor<Vec<u8>>,
+        bytes_read: usize,
+    }
+
+    impl CountingReader {
+        fn new(data: Vec<u8>) -> Self {
+            Self {
+                inner: std::io::Cursor::new(data),
+                bytes_read: 0,
+            }
+        }
+    }
+
+    impl std::io::Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    impl std::io::Seek for CountingReader {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    fn make_v3_bank(generation: u32, key: &[u8], val: &[u8]) -> Vec<u8> {
+        let mut p = super::Partition {
+            header: StoreHeader {
+                name: VARIABLE_STORE_SIGNATURE,
+                size: PARTITION_SIZE as u32,
+                generation,
+                state: 0xFE,
+                flags: 0xFF,
+                version: VARIABLE_STORE_VERSION,
+                system_size: 0x4000,
+                common_size: 0xC000,
+            },
+            values: Vec::new(),
+            empty_region_end: PARTITION_SIZE,
+        };
+        crate::Partition::insert_variable(&mut p, key, Cow::Borrowed(val), VarType::System);
+        let mut out = Vec::with_capacity(PARTITION_SIZE);
+        p.serialize(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn read_active_partition_reads_small_subset_of_1mib_v3() {
+        let mut img = vec![0xFFu8; 16 * PARTITION_SIZE];
+        let old_bank = make_v3_bank(10, b"backlight-nits", b"0x00500000");
+        let new_bank = make_v3_bank(11, b"backlight-nits", b"0x01a90000");
+        img[2 * PARTITION_SIZE..3 * PARTITION_SIZE].copy_from_slice(&old_bank);
+        img[7 * PARTITION_SIZE..8 * PARTITION_SIZE].copy_from_slice(&new_bank);
+
+        let mut reader = CountingReader::new(img.clone());
+        let active = crate::read_active_image(&mut reader).unwrap();
+        // 16 * 24B headers (384B) + 1 * 4096B chunk = 4480B (vs 1,048,576B full read!)
+        assert!(reader.bytes_read <= 8192, "read too many bytes: {}", reader.bytes_read);
+
+        let mut fast_nv = crate::nvram_parse(&active).unwrap();
+        let mut full_nv = crate::nvram_parse(&img).unwrap();
+        assert_eq!(
+            fast_nv.active_part_mut().get_variable(b"backlight-nits", VarType::System).unwrap().value(),
+            full_nv.active_part_mut().get_variable(b"backlight-nits", VarType::System).unwrap().value()
+        );
+    }
+
+    #[test]
+    fn read_active_partition_skips_corrupt_highest_generation() {
+        let mut img = vec![0xFFu8; 16 * PARTITION_SIZE];
+        let good = make_v3_bank(5, b"backlight-nits", b"0x008c0000");
+        let mut bad = make_v3_bank(6, b"backlight-nits", b"0x01000000");
+        // Corrupt a payload byte so CRC fails on gen 6.
+        let last_var_byte = STORE_HEADER_SIZE + VAR_HEADER_SIZE + b"backlight-nits".len() + 2;
+        bad[last_var_byte] ^= 0xFF;
+        img[0..PARTITION_SIZE].copy_from_slice(&good);
+        img[PARTITION_SIZE..2 * PARTITION_SIZE].copy_from_slice(&bad);
+
+        let mut reader = CountingReader::new(img.clone());
+        let active = crate::read_active_image(&mut reader).unwrap();
+        let mut fast_nv = crate::nvram_parse(&active).unwrap();
+        let mut full_nv = crate::nvram_parse(&img).unwrap();
+        assert_eq!(
+            fast_nv.active_part_mut().get_variable(b"backlight-nits", VarType::System).unwrap().value(),
+            full_nv.active_part_mut().get_variable(b"backlight-nits", VarType::System).unwrap().value()
+        );
+        assert_eq!(
+            fast_nv.active_part_mut().get_variable(b"backlight-nits", VarType::System).unwrap().value().as_ref(),
+            b"0x008c0000"
+        );
+    }
+
 }

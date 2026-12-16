@@ -62,18 +62,59 @@ pub fn open_rw(path: &Path) -> io::Result<File> {
     }
 }
 
+fn erase_info_for_range(
+    offset: u32,
+    size: usize,
+    mtd_size: Option<u32>,
+) -> io::Result<Option<EraseInfoUser>> {
+    if size == 0 {
+        return Ok(None);
+    }
+    let length = u32::try_from(size).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("MTD erase size {size} exceeds u32::MAX"),
+        )
+    })?;
+    let end = offset.checked_add(length).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("MTD erase range {offset:#x}+{length:#x} overflows u32"),
+        )
+    })?;
+    if let Some(total) = mtd_size {
+        if end > total {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "MTD erase range {offset:#x}..{end:#x} exceeds device size {total:#x}"
+                ),
+            ));
+        }
+    }
+    Ok(Some(EraseInfoUser {
+        start: offset,
+        length,
+    }))
+}
+
 impl<T> NvramWriter for T
 where
     T: Seek + Write + AsRawFd,
 {
     fn erase_if_needed(&mut self, offset: u32, size: usize) -> std::io::Result<()> {
-        // Not an MTD device (a file copy, say): there is nothing to erase.
-        if unsafe { mtd_mem_get_info(self.as_raw_fd(), &mut MtdInfoUser::default()) }.is_err() {
+        if erase_info_for_range(offset, size, None)?.is_none() {
             return Ok(());
         }
-        let erase_info = EraseInfoUser {
-            start: offset,
-            length: size as u32,
+        // Not an MTD device (a file copy, say): there is nothing to erase.
+        let mut info = MtdInfoUser::default();
+        if unsafe { mtd_mem_get_info(self.as_raw_fd(), &mut info) }.is_err() {
+            return Ok(());
+        }
+        let Some(erase_info) =
+            erase_info_for_range(offset, size, (info.size > 0).then_some(info.size))?
+        else {
+            return Ok(());
         };
         unsafe { mtd_mem_erase(self.as_raw_fd(), &erase_info) }?;
         Ok(())
@@ -176,5 +217,41 @@ mod tests {
                 "non-MTD file should keep its raw OS error: {e}"
             );
         }
+    }
+
+    #[test]
+    fn erase_if_needed_rejects_size_and_offset_overflow() {
+        let s = Scratch::new("erase-overflow");
+        let p = s.path("nvram.bin");
+        fs::write(&p, [0xffu8; 16]).unwrap();
+        let mut f = File::options().read(true).write(true).open(&p).unwrap();
+
+        let err = NvramWriter::erase_if_needed(&mut f, u32::MAX, 16)
+            .expect_err("offset + size u32 overflow must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        if usize::BITS > 32 {
+            let err = NvramWriter::erase_if_needed(&mut f, 0, (u32::MAX as usize) + 1)
+                .expect_err("size > u32::MAX must fail");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn erase_info_for_range_validates_zero_bounds_and_device_size() {
+        assert!(erase_info_for_range(0x1000, 0, Some(0x10000))
+            .unwrap()
+            .is_none());
+
+        let info = erase_info_for_range(0x1000, 0x4000, Some(0x10000))
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.start, 0x1000);
+        assert_eq!(info.length, 0x4000);
+
+        let err = erase_info_for_range(0xc000, 0x5000, Some(0x10000))
+            .err()
+            .expect("range past MTD size must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

@@ -96,15 +96,18 @@ impl<'a> Cursor<'a> {
     }
 }
 
+fn c_string_lossy(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
 fn parse_bt_device(c: &mut Cursor) -> Result<BtDevice> {
     let mac = c.array()?;
     let class = c.u16()?;
     c.take(2)?;
     // u16 length, then a NUL-terminated UTF-8 name.
     let name_len = c.u16()? as usize;
-    let name = c.take(name_len)?;
-    let name = name.strip_suffix(&[0]).unwrap_or(name);
-    let name = String::from_utf8_lossy(name).into_owned();
+    let name = c_string_lossy(c.take(name_len)?);
     let link_key = c.array()?;
     let product_id = c.u16()?;
     let vendor_id = c.u16()?;
@@ -168,12 +171,18 @@ pub fn parse_ble_info(data: &[u8]) -> Result<Vec<BleDevice>> {
         let value = c.take(len)?;
         let ok = match tag {
             0x02 => {
-                device.name = String::from_utf8_lossy(value).into_owned();
+                device.name = c_string_lossy(value);
                 true
             }
             0x04 => le_uint(value).map(|v| device.product_id = v).is_some(),
             0x05 => le_uint(value).map(|v| device.vendor_id = v).is_some(),
-            0x06 => value.first().map(|&v| device.vendor_source = v).is_some(),
+            0x06 => match *value {
+                [v] => {
+                    device.vendor_source = v;
+                    true
+                }
+                _ => false,
+            },
             0x08 => value.try_into().map(|k| device.irk = Some(k)).is_ok(),
             0x09 => ltk(value).map(|k| device.ltk = Some(k)).is_some(),
             0x0a => value
@@ -402,9 +411,22 @@ mod tests {
     #[test]
     fn odd_sized_fields_are_skipped() {
         let mut rec = ble_record(&[legacy_mouse()]);
-        rec.extend_from_slice(&[0x0a, 0x03, 1, 2, 3, 0x08, 0x02, 1, 2]);
+        rec.extend_from_slice(&[0x0a, 0x03, 1, 2, 3, 0x08, 0x02, 1, 2, 0x06, 0x02, 9, 8]);
         let devs = parse_ble_info(&rec).unwrap();
         assert_eq!(devs[0].ediv, 0x1234);
         assert_eq!(devs[0].irk, Some(key(0x10)));
+        assert_eq!(devs[0].vendor_source, 2);
+    }
+
+    #[test]
+    fn bt_and_ble_names_strip_nul_padding_and_embedded_nuls() {
+        let dev = bt_device([0xAA, 1, 2, 3, 4, 5], "Headphones\0\0pad", key(1));
+        let info = parse_bt_info(&bt_record(ADAPTER, &[dev])).unwrap();
+        assert_eq!(info.devices[0].name, "Headphones");
+
+        let mut ble = legacy_mouse();
+        ble.name = "Test Mouse\0trailing".into();
+        let devs = parse_ble_info(&ble_record(&[ble])).unwrap();
+        assert_eq!(devs[0].name, "Test Mouse");
     }
 }

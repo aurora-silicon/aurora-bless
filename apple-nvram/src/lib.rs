@@ -65,6 +65,30 @@ impl Display for VarType {
     }
 }
 
+
+/// Read the minimal bytes needed for read-only parsing of an NVRAM image or
+/// MTD device. For v3 NVRAM this scans only the 24-byte bank headers and reads
+/// the used prefix of the active bank instead of the full 1 MiB device; for
+/// v1/v2 or non-seekable streams it falls back to reading the whole input.
+pub fn read_active_image<R: std::io::Read + std::io::Seek>(r: &mut R) -> std::io::Result<Vec<u8>> {
+    if let Ok(total_len) = r.seek(std::io::SeekFrom::End(0)) {
+        if let Some(active) = v3::read_active_partition(r, total_len)? {
+            return Ok(active);
+        }
+        let _ = r.seek(std::io::SeekFrom::Start(0));
+    }
+    let mut data = Vec::new();
+    r.read_to_end(&mut data)?;
+    Ok(data)
+}
+
+/// Open `path` read-only and read only the active NVRAM image bytes needed for
+/// read-only variable lookups.
+pub fn read_active_image_path(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    read_active_image(&mut file)
+}
+
 pub fn nvram_parse<'a>(nvr: &'a [u8]) -> Result<Box<dyn Nvram<'a> + 'a>> {
     match (v3::Nvram::parse(nvr), v1v2::Nvram::parse(nvr)) {
         (Ok(nvram_v3), Err(_)) => Ok(Box::new(nvram_v3)),

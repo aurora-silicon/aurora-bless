@@ -96,6 +96,7 @@ impl OmapKey<'_> {
 struct OmapVal<'a>(&'a [u8]);
 impl OmapVal<'_> {
     const SIZE: usize = 16;
+    const DELETED: u32 = 0x1;
     fn flags(&self) -> u32 {
         u32::from_le_bytes(self.0[0..4].try_into().unwrap())
     }
@@ -114,9 +115,13 @@ impl BTreeInfo {
 
 struct BTreeNodePhys<'a>(&'a [u8]);
 impl BTreeNodePhys<'_> {
-    const FIXED_KV_SIZE: u16 = 0x4;
     const ROOT: u16 = 0x1;
+    const FIXED_KV_SIZE: u16 = 0x4;
+    const HASHED: u16 = 0x8;
     const SIZE: usize = 56;
+    const CHILD_PTR_SIZE: usize = 8;
+    const HASHED_CHILD_VAL_SIZE: usize = 72;
+    const MAX_DEPTH: usize = 64;
     fn flags(&self) -> u16 {
         u16::from_le_bytes(self.0[32..32 + 2].try_into().unwrap())
     }
@@ -133,6 +138,10 @@ impl BTreeNodePhys<'_> {
 
 struct ApfsSuperblock<'a>(&'a [u8]);
 impl ApfsSuperblock<'_> {
+    const MAGIC: u32 = 0x4253_5041; // 'BSPA' / "APSB"
+    fn magic(&self) -> u32 {
+        u32::from_le_bytes(self.0[32..32 + 4].try_into().unwrap())
+    }
     fn volname(&self) -> &[u8] {
         &self.0[704..704 + 128]
     }
@@ -173,12 +182,11 @@ fn block_offset(block: u64, block_size: u64) -> io::Result<u64> {
     })
 }
 
-// should probably fix xids here
-fn lookup(cur_node: &BTreeNodePhys, key: u64) -> Option<u64> {
+fn btree_node_layout(cur_node: &BTreeNodePhys) -> Option<(usize, usize, usize, usize)> {
     if cur_node.0.len() < BTreeNodePhys::SIZE {
         return None;
     }
-    if cur_node.level() != 0 || cur_node.flags() & BTreeNodePhys::FIXED_KV_SIZE == 0 {
+    if cur_node.flags() & BTreeNodePhys::FIXED_KV_SIZE == 0 {
         return None;
     }
     let is_root = cur_node.flags() & BTreeNodePhys::ROOT != 0;
@@ -196,6 +204,15 @@ fn lookup(cur_node: &BTreeNodePhys, key: u64) -> Option<u64> {
     if nkeys > toc_len / KVOff::SIZE {
         return None;
     }
+    Some((toc_off, key_start, val_end, nkeys))
+}
+
+fn lookup_leaf(cur_node: &BTreeNodePhys, key: u64, max_xid: u64) -> Option<u64> {
+    let (toc_off, key_start, val_end, nkeys) = btree_node_layout(cur_node)?;
+    if cur_node.level() != 0 {
+        return None;
+    }
+    let mut best: Option<(u64, u32, u64)> = None;
     for i in 0..nkeys {
         let entry_off = toc_off + i * KVOff::SIZE;
         let entry = KVOff(cur_node.0.get(entry_off..entry_off + KVOff::SIZE)?);
@@ -205,17 +222,106 @@ fn lookup(cur_node: &BTreeNodePhys, key: u64) -> Option<u64> {
             return None;
         }
         let map_key = OmapKey(cur_node.0.get(key_off..key_end)?);
-        if map_key.oid() == key {
+        let xid = map_key.xid();
+        if map_key.oid() == key && xid <= max_xid {
             let val_off = val_end.checked_sub(entry.v() as usize)?;
             let val_end_off = val_off.checked_add(OmapVal::SIZE)?;
             if val_off < key_start || val_end_off > val_end {
                 return None;
             }
             let val = OmapVal(cur_node.0.get(val_off..val_end_off)?);
-            return Some(val.paddr());
+            if best.map_or(true, |(best_xid, _, _)| xid >= best_xid) {
+                best = Some((xid, val.flags(), val.paddr()));
+            }
         }
     }
-    None
+    best.and_then(|(_, flags, paddr)| (flags & OmapVal::DELETED == 0).then_some(paddr))
+}
+
+fn lookup_internal(cur_node: &BTreeNodePhys, key: u64, max_xid: u64) -> Option<u64> {
+    let (toc_off, key_start, val_end, nkeys) = btree_node_layout(cur_node)?;
+    if cur_node.level() == 0 {
+        return None;
+    }
+    let val_size = if cur_node.flags() & BTreeNodePhys::HASHED != 0 {
+        BTreeNodePhys::HASHED_CHILD_VAL_SIZE
+    } else {
+        BTreeNodePhys::CHILD_PTR_SIZE
+    };
+    let mut best: Option<((u64, u64), u64)> = None;
+    for i in 0..nkeys {
+        let entry_off = toc_off + i * KVOff::SIZE;
+        let entry = KVOff(cur_node.0.get(entry_off..entry_off + KVOff::SIZE)?);
+        let key_off = key_start.checked_add(entry.k() as usize)?;
+        let key_end = key_off.checked_add(OmapKey::SIZE)?;
+        if key_end > val_end {
+            return None;
+        }
+        let map_key = OmapKey(cur_node.0.get(key_off..key_end)?);
+        let entry_key = (map_key.oid(), map_key.xid());
+        if entry_key <= (key, max_xid) {
+            let val_off = val_end.checked_sub(entry.v() as usize)?;
+            let val_end_off = val_off.checked_add(val_size)?;
+            if val_off < key_start || val_end_off > val_end {
+                return None;
+            }
+            let child_paddr = u64::from_le_bytes(
+                cur_node
+                    .0
+                    .get(val_off..val_off + BTreeNodePhys::CHILD_PTR_SIZE)?
+                    .try_into()
+                    .ok()?,
+            );
+            if best.map_or(true, |(best_key, _)| entry_key >= best_key) {
+                best = Some((entry_key, child_paddr));
+            }
+        }
+    }
+    best.map(|(_, child_paddr)| child_paddr)
+}
+
+fn lookup(cur_node: &BTreeNodePhys, key: u64) -> Option<u64> {
+    lookup_leaf(cur_node, key, u64::MAX)
+}
+
+fn lookup_omap<T: Read + Seek>(
+    disk: &mut T,
+    block_size: u32,
+    root_bytes: &[u8],
+    key: u64,
+    max_xid: u64,
+) -> io::Result<Option<u64>> {
+    let root = BTreeNodePhys(root_bytes);
+    if root.0.len() < BTreeNodePhys::SIZE {
+        return Ok(None);
+    }
+    if root.level() == 0 {
+        return Ok(lookup_leaf(&root, key, max_xid));
+    }
+    let mut cur_level = root.level();
+    let Some(mut next_paddr) = lookup_internal(&root, key, max_xid) else {
+        return Ok(None);
+    };
+    let mut buf = vec![0; block_size as usize];
+    for _ in 0..BTreeNodePhys::MAX_DEPTH {
+        pread(disk, block_offset(next_paddr, block_size as u64)?, &mut buf)?;
+        let node = BTreeNodePhys(&buf);
+        if node.0.len() < BTreeNodePhys::SIZE
+            || node.flags() & BTreeNodePhys::ROOT != 0
+            || node.level() >= cur_level
+        {
+            return Ok(None);
+        }
+        if node.level() == 0 {
+            return Ok(lookup_leaf(&node, key, max_xid));
+        }
+        cur_level = node.level();
+        let Some(child_paddr) = lookup_internal(&node, key, max_xid) else {
+            return Ok(None);
+        };
+        next_paddr = child_paddr;
+    }
+    Ok(None)
 }
 
 fn trim_zeroes(s: &[u8]) -> &[u8] {
@@ -270,7 +376,6 @@ fn scan_volume<T: Read + Seek>(disk: &mut T) -> io::Result<HashMap<Uuid, Vec<Vol
     let omap = OmapPhys(&omap_bytes);
     let mut node_bytes = vec![0; block_size_u32 as usize];
     pread(disk, block_offset(omap.tree_oid(), block_size)?, &mut node_bytes)?;
-    let node = BTreeNodePhys(&node_bytes);
     let mut vgs_found = HashMap::<Uuid, Vec<Volume>>::new();
     let mut asb_bytes = vec![0; block_size_u32 as usize];
     for i in 0..NxSuperblock::MAX_FILE_SYSTEMS {
@@ -278,12 +383,12 @@ fn scan_volume<T: Read + Seek>(disk: &mut T) -> io::Result<HashMap<Uuid, Vec<Vol
         if fs_id == 0 {
             continue;
         }
-        let Some(vsb) = lookup(&node, fs_id) else {
+        let Some(vsb) = lookup_omap(disk, block_size_u32, &node_bytes, fs_id, sb.xid())? else {
             continue;
         };
         pread(disk, block_offset(vsb, block_size)?, &mut asb_bytes)?;
         let asb = ApfsSuperblock(&asb_bytes);
-        if asb.volume_group_id().is_nil() {
+        if asb.magic() != ApfsSuperblock::MAGIC || asb.volume_group_id().is_nil() {
             continue;
         }
         if let Ok(name) = std::str::from_utf8(trim_zeroes(asb.volname())) {
@@ -589,9 +694,9 @@ mod tests {
         blk
     }
 
-    fn make_omap_leaf_node(entries: &[(u64, u64)]) -> Vec<u8> {
+    fn make_omap_leaf_node_full(flags: u16, entries: &[(u64, u64, u32, u64)]) -> Vec<u8> {
         let mut blk = vec![0u8; 4096];
-        write_u16(&mut blk, 32, BTreeNodePhys::ROOT | BTreeNodePhys::FIXED_KV_SIZE);
+        write_u16(&mut blk, 32, flags);
         write_u16(&mut blk, 34, 0);
         write_u32(&mut blk, 36, entries.len() as u32);
         let toc_len = (entries.len() * KVOff::SIZE) as u16;
@@ -599,25 +704,58 @@ mod tests {
         write_u16(&mut blk, 42, toc_len);
         let toc_off = BTreeNodePhys::SIZE;
         let key_start = toc_off + toc_len as usize;
-        let val_end = blk.len() - BTreeInfo::SIZE;
-        for (i, &(oid, paddr)) in entries.iter().enumerate() {
+        let is_root = flags & BTreeNodePhys::ROOT != 0;
+        let val_end = blk.len() - if is_root { BTreeInfo::SIZE } else { 0 };
+        for (i, &(oid, xid, vflags, paddr)) in entries.iter().enumerate() {
             let k_rel = (i * 16) as u16;
             let v_rel = ((i + 1) * 16) as u16;
             write_u16(&mut blk, toc_off + i * KVOff::SIZE, k_rel);
             write_u16(&mut blk, toc_off + i * KVOff::SIZE + 2, v_rel);
             let k_off = key_start + k_rel as usize;
             write_u64(&mut blk, k_off, oid);
-            write_u64(&mut blk, k_off + 8, 1);
+            write_u64(&mut blk, k_off + 8, xid);
             let v_off = val_end - v_rel as usize;
-            write_u32(&mut blk, v_off, 0);
+            write_u32(&mut blk, v_off, vflags);
             write_u32(&mut blk, v_off + 4, 4096);
             write_u64(&mut blk, v_off + 8, paddr);
         }
         blk
     }
 
+    fn make_omap_internal_node(flags: u16, level: u16, entries: &[(u64, u64, u64)]) -> Vec<u8> {
+        let mut blk = vec![0u8; 4096];
+        write_u16(&mut blk, 32, flags);
+        write_u16(&mut blk, 34, level);
+        write_u32(&mut blk, 36, entries.len() as u32);
+        let toc_len = (entries.len() * KVOff::SIZE) as u16;
+        write_u16(&mut blk, 40, 0);
+        write_u16(&mut blk, 42, toc_len);
+        let toc_off = BTreeNodePhys::SIZE;
+        let key_start = toc_off + toc_len as usize;
+        let is_root = flags & BTreeNodePhys::ROOT != 0;
+        let val_end = blk.len() - if is_root { BTreeInfo::SIZE } else { 0 };
+        for (i, &(oid, xid, child_paddr)) in entries.iter().enumerate() {
+            let k_rel = (i * 16) as u16;
+            let v_rel = ((i + 1) * 8) as u16;
+            write_u16(&mut blk, toc_off + i * KVOff::SIZE, k_rel);
+            write_u16(&mut blk, toc_off + i * KVOff::SIZE + 2, v_rel);
+            let k_off = key_start + k_rel as usize;
+            write_u64(&mut blk, k_off, oid);
+            write_u64(&mut blk, k_off + 8, xid);
+            let v_off = val_end - v_rel as usize;
+            write_u64(&mut blk, v_off, child_paddr);
+        }
+        blk
+    }
+
+    fn make_omap_leaf_node(entries: &[(u64, u64)]) -> Vec<u8> {
+        let full: Vec<_> = entries.iter().map(|&(oid, paddr)| (oid, 1, 0, paddr)).collect();
+        make_omap_leaf_node_full(BTreeNodePhys::ROOT | BTreeNodePhys::FIXED_KV_SIZE, &full)
+    }
+
     fn make_apfs_sb_block(name: &str, vg_uuid: Uuid, role: u16) -> Vec<u8> {
         let mut blk = vec![0u8; 4096];
+        write_u32(&mut blk, 32, 0x4253_5041); // 'APSB'
         blk[240..256].copy_from_slice(Uuid::from_u128(0x1234).as_bytes());
         let nb = name.as_bytes();
         blk[704..704 + nb.len()].copy_from_slice(nb);
@@ -731,5 +869,142 @@ mod tests {
         let mut bad_v_short = make_omap_leaf_node(&[(1, 2)]);
         write_u16(&mut bad_v_short, BTreeNodePhys::SIZE + 2, 4);
         assert_eq!(lookup(&BTreeNodePhys(&bad_v_short), 1), None);
+    }
+
+    #[test]
+    fn scan_volume_traverses_multilevel_omap_btree() {
+        let vg_a = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+        let vg_b = Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
+        let mut img = vec![0u8; 12 * 4096];
+        // Block 0: NX superblock (xid=6) referencing two volumes 0x400 and 0x500
+        let mut nx = make_nx_block(4096, 6, 0, 0, 1, 0x400);
+        write_u64(&mut nx, 184 + 8, 0x500);
+        img[0..4096].copy_from_slice(&nx);
+        // Block 1: OMAP -> root node at block 2
+        img[4096..8192].copy_from_slice(&make_omap_block(2));
+        // Block 2: level-2 root internal node -> level-1 internal nodes at blocks 3 & 4
+        img[2 * 4096..3 * 4096].copy_from_slice(&make_omap_internal_node(
+            BTreeNodePhys::ROOT | BTreeNodePhys::FIXED_KV_SIZE,
+            2,
+            &[(0x400, 1, 3), (0x500, 1, 4)],
+        ));
+        // Block 3: level-1 internal node splitting 0x400 across leaves 5 (xid 1..3) and 6 (xid 5..8)
+        img[3 * 4096..4 * 4096].copy_from_slice(&make_omap_internal_node(
+            BTreeNodePhys::FIXED_KV_SIZE,
+            1,
+            &[(0x400, 1, 5), (0x400, 5, 6)],
+        ));
+        // Block 4: level-1 internal node -> leaf 7 for 0x500
+        img[4 * 4096..5 * 4096].copy_from_slice(&make_omap_internal_node(
+            BTreeNodePhys::FIXED_KV_SIZE,
+            1,
+            &[(0x500, 1, 7)],
+        ));
+        // Block 5: leaf (non-root) older XIDs for 0x400
+        img[5 * 4096..6 * 4096].copy_from_slice(&make_omap_leaf_node_full(
+            BTreeNodePhys::FIXED_KV_SIZE,
+            &[(0x400, 1, 0, 8), (0x400, 3, 0, 8)],
+        ));
+        // Block 6: leaf (non-root) xid=5 (must win for sb.xid=6) and xid=9 (future, ignored)
+        img[6 * 4096..7 * 4096].copy_from_slice(&make_omap_leaf_node_full(
+            BTreeNodePhys::FIXED_KV_SIZE,
+            &[(0x400, 5, 0, 9), (0x400, 9, 0, 10)],
+        ));
+        // Block 7: leaf (non-root) for 0x500 -> block 11
+        img[7 * 4096..8 * 4096].copy_from_slice(&make_omap_leaf_node_full(
+            BTreeNodePhys::FIXED_KV_SIZE,
+            &[(0x500, 2, 0, 11)],
+        ));
+        img[8 * 4096..9 * 4096].copy_from_slice(&make_apfs_sb_block("Old Name", vg_a, VOL_ROLE_SYSTEM));
+        img[9 * 4096..10 * 4096].copy_from_slice(&make_apfs_sb_block("Macintosh HD", vg_a, VOL_ROLE_SYSTEM));
+        img[10 * 4096..11 * 4096].copy_from_slice(&make_apfs_sb_block("Future Name", vg_a, VOL_ROLE_SYSTEM));
+        img[11 * 4096..12 * 4096].copy_from_slice(&make_apfs_sb_block("Second OS", vg_b, VOL_ROLE_SYSTEM));
+
+        let vgs = scan_volume(&mut io::Cursor::new(img)).expect("3-level OMAP should scan cleanly");
+        assert_eq!(vgs.len(), 2, "expected both volume groups, got {vgs:?}");
+        assert_eq!(vgs[&vg_a][0].name, "Macintosh HD");
+        assert_eq!(vgs[&vg_b][0].name, "Second OS");
+    }
+
+    #[test]
+    fn scan_volume_selects_latest_xid_and_respects_tombstones() {
+        let vg_live = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+        let vg_del = Uuid::parse_str("22222222-3333-4444-5555-666666666666").unwrap();
+        let mut img = vec![0u8; 8 * 4096];
+        let mut nx = make_nx_block(4096, 5, 0, 0, 1, 0x400);
+        write_u64(&mut nx, 184 + 8, 0x401);
+        img[0..4096].copy_from_slice(&nx);
+        img[4096..8192].copy_from_slice(&make_omap_block(2));
+        // 0x400: xid 2 (old), xid 5 (current), xid 9 (future)
+        // 0x401: xid 2 (live), xid 4 (OMAP_VAL_DELETED tombstone = 0x1)
+        img[2 * 4096..3 * 4096].copy_from_slice(&make_omap_leaf_node_full(
+            BTreeNodePhys::ROOT | BTreeNodePhys::FIXED_KV_SIZE,
+            &[
+                (0x400, 2, 0, 3),
+                (0x400, 5, 0, 4),
+                (0x400, 9, 0, 5),
+                (0x401, 2, 0, 6),
+                (0x401, 4, 0x1, 0),
+            ],
+        ));
+        img[3 * 4096..4 * 4096].copy_from_slice(&make_apfs_sb_block("Stale", vg_live, VOL_ROLE_SYSTEM));
+        img[4 * 4096..5 * 4096].copy_from_slice(&make_apfs_sb_block("Current", vg_live, VOL_ROLE_SYSTEM));
+        img[5 * 4096..6 * 4096].copy_from_slice(&make_apfs_sb_block("Future", vg_live, VOL_ROLE_SYSTEM));
+        img[6 * 4096..7 * 4096].copy_from_slice(&make_apfs_sb_block("Deleted", vg_del, VOL_ROLE_SYSTEM));
+
+        let vgs = scan_volume(&mut io::Cursor::new(img)).expect("leaf XID scan should succeed");
+        assert_eq!(vgs.len(), 1, "deleted volume must not be resurrected: {vgs:?}");
+        assert_eq!(vgs[&vg_live][0].name, "Current");
+    }
+
+    #[test]
+    fn scan_volume_guards_corrupt_cycles_and_bad_asb_magic() {
+        let vg = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap();
+
+        // Cycle: level-1 root pointing back to itself (non-decreasing level)
+        let mut cyclic = vec![0u8; 4 * 4096];
+        cyclic[0..4096].copy_from_slice(&make_nx_block(4096, 5, 0, 0, 1, 0x400));
+        cyclic[4096..8192].copy_from_slice(&make_omap_block(2));
+        cyclic[2 * 4096..3 * 4096].copy_from_slice(&make_omap_internal_node(
+            BTreeNodePhys::ROOT | BTreeNodePhys::FIXED_KV_SIZE,
+            1,
+            &[(0x400, 1, 2)],
+        ));
+        let vgs = scan_volume(&mut io::Cursor::new(cyclic)).expect("cyclic tree must terminate");
+        assert!(vgs.is_empty());
+
+        // Non-root child spuriously marked BTNODE_ROOT must be rejected
+        let mut child_root = vec![0u8; 5 * 4096];
+        child_root[0..4096].copy_from_slice(&make_nx_block(4096, 5, 0, 0, 1, 0x400));
+        child_root[4096..8192].copy_from_slice(&make_omap_block(2));
+        child_root[2 * 4096..3 * 4096].copy_from_slice(&make_omap_internal_node(
+            BTreeNodePhys::ROOT | BTreeNodePhys::FIXED_KV_SIZE,
+            1,
+            &[(0x400, 1, 3)],
+        ));
+        child_root[3 * 4096..4 * 4096].copy_from_slice(&make_omap_leaf_node(&[(0x400, 4)]));
+        child_root[4 * 4096..5 * 4096].copy_from_slice(&make_apfs_sb_block("BadChild", vg, VOL_ROLE_SYSTEM));
+        let vgs = scan_volume(&mut io::Cursor::new(child_root)).expect("child with ROOT flag must fail cleanly");
+        assert!(vgs.is_empty());
+
+        // Corrupt internal node value offset must return None without panic
+        let mut bad_internal = make_omap_internal_node(
+            BTreeNodePhys::ROOT | BTreeNodePhys::FIXED_KV_SIZE,
+            1,
+            &[(0x400, 1, 3)],
+        );
+        write_u16(&mut bad_internal, BTreeNodePhys::SIZE + 2, 4);
+        assert_eq!(lookup_internal(&BTreeNodePhys(&bad_internal), 0x400, 5), None);
+
+        // Volume block lacking APSB magic must be ignored instead of parsed as a volume
+        let mut bad_magic = vec![0u8; 4 * 4096];
+        bad_magic[0..4096].copy_from_slice(&make_nx_block(4096, 5, 0, 0, 1, 0x400));
+        bad_magic[4096..8192].copy_from_slice(&make_omap_block(2));
+        bad_magic[2 * 4096..3 * 4096].copy_from_slice(&make_omap_leaf_node(&[(0x400, 3)]));
+        let mut fake_sb = make_apfs_sb_block("Garbage", vg, VOL_ROLE_SYSTEM);
+        write_u32(&mut fake_sb, 32, 0xdead_beef);
+        bad_magic[3 * 4096..4 * 4096].copy_from_slice(&fake_sb);
+        let vgs = scan_volume(&mut io::Cursor::new(bad_magic)).expect("bad APSB magic should skip");
+        assert!(vgs.is_empty(), "non-APSB block should not be treated as a volume: {vgs:?}");
     }
 }

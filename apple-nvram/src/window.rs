@@ -41,6 +41,13 @@ impl WriteWindow {
 
     /// As `open`, with the read-only parameter at `param`.
     pub fn open_with(device: &File, param: &Path) -> io::Result<Self> {
+        Self::open_with_writer(device, param, |p, v| fs::write(p, v))
+    }
+
+    fn open_with_writer<F>(device: &File, param: &Path, write_param: F) -> io::Result<Self>
+    where
+        F: FnOnce(&Path, &str) -> io::Result<()>,
+    {
         #[allow(deprecated)]
         nix::fcntl::flock(device.as_raw_fd(), nix::fcntl::FlockArg::LockExclusive)
             .map_err(io::Error::from)?;
@@ -68,12 +75,13 @@ impl WriteWindow {
         let mut old_mask = SigSet::empty();
         pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&held), Some(&mut old_mask))
             .map_err(io::Error::from)?;
-        // From here on drop restores both the parameter and the mask.
-        let window = Self {
-            restore: Some(param.to_owned()),
+        // Drop restores the signal mask immediately; parameter restoration is
+        // armed only after `param` has actually been cleared to "N".
+        let mut window = Self {
+            restore: None,
             old_mask: Some(old_mask),
         };
-        fs::write(param, "N").map_err(|e| {
+        write_param(param, "N").map_err(|e| {
             if e.raw_os_error() == Some(nix::libc::EPERM) {
                 io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -85,6 +93,7 @@ impl WriteWindow {
                 e
             }
         })?;
+        window.restore = Some(param.to_owned());
         Ok(window)
     }
 }
@@ -210,5 +219,26 @@ mod tests {
             assert!(held());
         }
         assert!(!held());
+    }
+
+    #[test]
+    fn failed_write_restores_signal_mask_without_restoring_param() {
+        let s = Scratch::new("eperm-param");
+        let param = s.path("read_only");
+        fs::write(&param, "Y\n").unwrap();
+        let dev = device(&s);
+        let held = || SigSet::thread_get_mask().unwrap().contains(Signal::SIGTERM);
+        assert!(!held());
+
+        let err = WriteWindow::open_with_writer(&dev, &param, |_, _| {
+            Err(io::Error::from_raw_os_error(nix::libc::EPERM))
+        })
+        .err()
+        .expect("simulated EPERM must fail");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("latched read-only"), "{err}");
+        assert!(!held(), "signal mask must be restored after failed write");
+        // Drop must not overwrite the untouched "Y\n" parameter with "Y".
+        assert_eq!(fs::read_to_string(&param).unwrap(), "Y\n");
     }
 }

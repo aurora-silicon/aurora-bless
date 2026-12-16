@@ -11,6 +11,7 @@ enum Error {
     SectionTooBig,
     ApplyError(std::io::Error),
     MissingPartitionName,
+    InvalidVariableName,
     MissingValue,
     VariableNotFound,
     UnknownPartition,
@@ -39,8 +40,15 @@ fn main() -> ExitCode {
     }
 }
 
+enum Op {
+    Read(Option<Vec<(VarType, String)>>),
+    Write(Vec<(VarType, String, Vec<u8>)>),
+    Delete(Vec<(VarType, String)>),
+}
+
 fn real_main() -> Result<()> {
     let matches = clap::command!()
+        .subcommand_required(true)
         .arg(clap::arg!(-d --device [DEVICE] "Path to the nvram device."))
         .subcommand(
             clap::Command::new("read")
@@ -50,17 +58,55 @@ fn real_main() -> Result<()> {
         .subcommand(
             clap::Command::new("delete")
                 .about("Delete nvram variables")
-                .arg(clap::Arg::new("variable").num_args(1..)),
+                .arg(clap::Arg::new("variable").required(true).num_args(1..)),
         )
         .subcommand(
             clap::Command::new("write")
                 .about("Write nvram variables")
-                .arg(clap::Arg::new("variable=value").num_args(1..)),
+                .arg(
+                    clap::Arg::new("variable=value")
+                        .required(true)
+                        .num_args(1..),
+                ),
         )
         .get_matches();
+
+    // Parse and validate all arguments before opening the NVRAM device or
+    // unlocking the boot NOR write window.
+    let op = match matches.subcommand() {
+        Some(("read", args)) => {
+            let vars = match args.get_many::<String>("variable") {
+                Some(vars) => Some(
+                    vars.map(|v| parse_var_key(v))
+                        .collect::<Result<Vec<_>>>()?,
+                ),
+                None => None,
+            };
+            Op::Read(vars)
+        }
+        Some(("write", args)) => {
+            let mut entries = Vec::new();
+            for var in args.get_many::<String>("variable=value").unwrap_or_default() {
+                let (key, value) = var.split_once('=').ok_or(Error::MissingValue)?;
+                let (typ, name) = parse_var_key(key)?;
+                entries.push((typ, name, read_var(value)?));
+            }
+            Op::Write(entries)
+        }
+        Some(("delete", args)) => {
+            let entries = args
+                .get_many::<String>("variable")
+                .unwrap_or_default()
+                .map(|v| parse_var_key(v))
+                .collect::<Result<Vec<_>>>()?;
+            Op::Delete(entries)
+        }
+        _ => unreachable!("clap enforces subcommand_required"),
+    };
+
     let default_name = "/dev/mtd/by-name/nvram".to_owned();
     let device = matches.get_one::<String>("device").unwrap_or(&default_name);
-    let writing = matches!(matches.subcommand_name(), Some("write") | Some("delete"));
+    let writing = matches!(op, Op::Write(_) | Op::Delete(_));
     // Reads open the device read-only, so they work while the boot NOR is
     // read-only and cannot change it.
     let mut file = if writing {
@@ -76,56 +122,57 @@ fn real_main() -> Result<()> {
     } else {
         None
     };
-    let mut data = Vec::new();
-    file.read_to_end(&mut data)
-        .map_err(|e| Error::Open(device.clone(), e))?;
+    let data = if matches!(op, Op::Read(_)) {
+        apple_nvram::read_active_image(&mut file)
+    } else {
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf).map(|_| buf)
+    }
+    .map_err(|e| Error::Open(device.clone(), e))?;
     let mut nv = nvram_parse(&data)?;
-    match matches.subcommand() {
-        Some(("read", args)) => {
+    match op {
+        Op::Read(Some(vars)) => {
             let active = nv.active_part_mut();
-
-            let vars = args.get_many::<String>("variable");
-            if let Some(vars) = vars {
-                for var in vars {
-                    let (part, name) = var.split_once(':').ok_or(Error::MissingPartitionName)?;
-                    let typ = part_by_name(part)?;
-                    let v = active
-                        .get_variable(name.as_bytes(), typ)
-                        .ok_or(Error::VariableNotFound)?;
-                    println!("{}", v);
-                }
-            } else {
-                for var in active.variables() {
-                    println!("{}", var);
-                }
+            for (typ, name) in vars {
+                let v = active
+                    .get_variable(name.as_bytes(), typ)
+                    .ok_or(Error::VariableNotFound)?;
+                println!("{}", v);
             }
         }
-        Some(("write", args)) => {
-            let vars = args.get_many::<String>("variable=value");
+        Op::Read(None) => {
+            let active = nv.active_part_mut();
+            for var in active.variables() {
+                println!("{}", var);
+            }
+        }
+        Op::Write(entries) => {
             nv.prepare_for_write();
             let active = nv.active_part_mut();
-            for var in vars.unwrap_or_default() {
-                let (key, value) = var.split_once('=').ok_or(Error::MissingValue)?;
-                let (part, name) = key.split_once(':').ok_or(Error::MissingPartitionName)?;
-                let typ = part_by_name(part)?;
-                active.insert_variable(name.as_bytes(), Cow::Owned(read_var(value)?), typ);
+            for (typ, name, value) in entries {
+                active.insert_variable(name.as_bytes(), Cow::Owned(value), typ);
             }
             nv.apply(&mut file)?;
         }
-        Some(("delete", args)) => {
-            let vars = args.get_many::<String>("variable");
+        Op::Delete(entries) => {
             nv.prepare_for_write();
             let active = nv.active_part_mut();
-            for var in vars.unwrap_or_default() {
-                let (part, name) = var.split_once(':').ok_or(Error::MissingPartitionName)?;
-                let typ = part_by_name(part)?;
+            for (typ, name) in entries {
                 active.remove_variable(name.as_bytes(), typ);
             }
             nv.apply(&mut file)?;
         }
-        _ => {}
     }
     Ok(())
+}
+
+fn parse_var_key(spec: &str) -> Result<(VarType, String)> {
+    let (part, name) = spec.split_once(':').ok_or(Error::MissingPartitionName)?;
+    let typ = part_by_name(part)?;
+    if name.is_empty() || name.bytes().any(|b| b == 0 || b == b'=') {
+        return Err(Error::InvalidVariableName);
+    }
+    Ok((typ, name.to_owned()))
 }
 
 fn part_by_name(name: &str) -> Result<VarType> {
@@ -143,6 +190,9 @@ fn read_var(val: &str) -> Result<Vec<u8>> {
     while i < val.len() {
         if val[i] == b'%' {
             let hex = val.get(i + 1..i + 3).ok_or(Error::InvalidHex)?;
+            if !hex.iter().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Error::InvalidHex);
+            }
             let hex = std::str::from_utf8(hex).map_err(|_| Error::InvalidHex)?;
             ret.push(u8::from_str_radix(hex, 16).map_err(|_| Error::InvalidHex)?);
             i += 3;
@@ -167,7 +217,7 @@ mod tests {
 
     #[test]
     fn read_var_rejects_bad_escapes() {
-        for bad in ["%", "%0", "%zz", "a%"] {
+        for bad in ["%", "%0", "%zz", "a%", "%+1", "%+f", "%-1"] {
             assert!(matches!(read_var(bad), Err(Error::InvalidHex)), "{bad}");
         }
     }
@@ -177,5 +227,27 @@ mod tests {
         assert!(matches!(part_by_name("system"), Ok(VarType::System)));
         assert!(matches!(part_by_name("common"), Ok(VarType::Common)));
         assert!(matches!(part_by_name("other"), Err(Error::UnknownPartition)));
+    }
+
+    #[test]
+    fn parse_var_key_validates_partition_and_name() {
+        let (typ, name) = parse_var_key("system:StartupMute").unwrap();
+        assert!(matches!(typ, VarType::System));
+        assert_eq!(name, "StartupMute");
+
+        assert!(matches!(
+            parse_var_key("no-colon"),
+            Err(Error::MissingPartitionName)
+        ));
+        assert!(matches!(
+            parse_var_key("bogus:foo"),
+            Err(Error::UnknownPartition)
+        ));
+        for bad in ["common:", "common:a\0b", "common:a=b"] {
+            assert!(
+                matches!(parse_var_key(bad), Err(Error::InvalidVariableName)),
+                "{bad:?}"
+            );
+        }
     }
 }

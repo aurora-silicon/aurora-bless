@@ -73,18 +73,47 @@ impl KeyFile {
             .filter(|g| g.name.as_deref() == Some(group))
             .flat_map(|g| g.lines.iter())
             .filter_map(|l| entry(l))
-            .find(|(k, _)| *k == key)
+            .filter(|(k, _)| *k == key)
             .map(|(_, v)| v)
+            .last()
     }
 
-    /// Sets `key` in `group`, keeping the line's place if it exists and
-    /// adding the group at the end if it does not.
+    /// Sets `key` in `group`, updating the last matching line in place and
+    /// removing any earlier duplicates (matching GLib's last-one-wins
+    /// semantics), or adding the group at the end if it does not exist.
     pub fn set(&mut self, group: &str, key: &str, value: &str) {
         let line = format!("{key}={value}");
+        let mut last_match = None;
+        for (gi, g) in self.groups.iter().enumerate() {
+            if g.name.as_deref() != Some(group) {
+                continue;
+            }
+            for (li, l) in g.lines.iter().enumerate() {
+                if entry(l).is_some_and(|(k, _)| k == key) {
+                    last_match = Some((gi, li));
+                }
+            }
+        }
+        if let Some((keep_g, keep_l)) = last_match {
+            self.groups[keep_g].lines[keep_l] = line;
+            for (gi, g) in self.groups.iter_mut().enumerate() {
+                if g.name.as_deref() != Some(group) {
+                    continue;
+                }
+                let mut li = 0;
+                g.lines.retain(|l| {
+                    let cur = li;
+                    li += 1;
+                    (gi == keep_g && cur == keep_l)
+                        || !entry(l).is_some_and(|(k, _)| k == key)
+                });
+            }
+            return;
+        }
         let pos = self
             .groups
             .iter()
-            .position(|g| g.name.as_deref() == Some(group));
+            .rposition(|g| g.name.as_deref() == Some(group));
         let g = match pos {
             Some(i) => &mut self.groups[i],
             None => {
@@ -95,14 +124,6 @@ impl KeyFile {
                 self.groups.last_mut().unwrap()
             }
         };
-        if let Some(l) = g
-            .lines
-            .iter_mut()
-            .find(|l| entry(l).is_some_and(|(k, _)| k == key))
-        {
-            *l = line;
-            return;
-        }
         // New keys go after the last non-blank line of the group.
         let at = g
             .lines
@@ -187,5 +208,31 @@ Services=00001800-0000-1000-8000-00805f9b34fb;00001812-0000-1000-8000-00805f9b34
     fn escapes_like_glib() {
         assert_eq!(escape(" a\\b\nc"), "\\sa\\\\b\\nc");
         assert_eq!(escape("Magic Mouse"), "Magic Mouse");
+    }
+
+    #[test]
+    fn duplicate_keys_use_last_value_and_deduplicate_on_set() {
+        let input = "[LinkKey]\nKey=OLD1\nType=4\nKey=OLD2\n";
+        let mut kf = KeyFile::parse(input);
+        assert_eq!(kf.get("LinkKey", "Key"), Some("OLD2"));
+
+        kf.set("LinkKey", "Key", "NEW");
+        assert_eq!(kf.get("LinkKey", "Key"), Some("NEW"));
+        assert_eq!(kf.to_text(), "[LinkKey]\nType=4\nKey=NEW\n");
+    }
+
+    #[test]
+    fn duplicate_groups_use_last_value_and_deduplicate_on_set() {
+        let input = "[LinkKey]\nKey=OLD1\nType=4\n\n[LinkKey]\nKey=OLD2\nPINLength=0\n";
+        let mut kf = KeyFile::parse(input);
+        assert_eq!(kf.get("LinkKey", "Key"), Some("OLD2"));
+
+        kf.set("LinkKey", "Key", "NEW");
+        assert_eq!(kf.get("LinkKey", "Key"), Some("NEW"));
+        let text = kf.to_text();
+        assert_eq!(text.matches("Key=").count(), 1, "stale Key= left behind:\n{text}");
+        assert!(text.contains("Key=NEW\n"), "{text}");
+        assert!(text.contains("Type=4\n"), "{text}");
+        assert!(text.contains("PINLength=0\n"), "{text}");
     }
 }

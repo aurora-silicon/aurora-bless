@@ -2,7 +2,6 @@
 //! aurora-btsync: use the Bluetooth pairings macOS made on Linux too.
 
 use std::{
-    fs,
     io::{stdout, Write},
     path::Path,
     process::ExitCode,
@@ -61,7 +60,7 @@ fn real_main() -> Result<(), String> {
         .get_matches();
 
     let device = matches.get_one::<String>("device").unwrap();
-    let data = fs::read(device).map_err(|e| format!("{device}: {e}"))?;
+    let data = apple_nvram::read_active_image_path(Path::new(device)).map_err(|e| format!("{device}: {e}"))?;
     let mut nv = nvram_parse(&data).map_err(|e| format!("{device}: {e:?}"))?;
     let active = nv.active_part_mut();
     let Some(bt_var) = active.get_variable(BT_VAR.as_bytes(), VarType::System) else {

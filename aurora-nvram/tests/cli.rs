@@ -129,3 +129,59 @@ fn missing_device_fails_without_a_panic() {
     assert!(err.contains("Open"), "{err}");
     assert!(!err.contains("panicked"), "{err}");
 }
+
+#[test]
+fn write_and_delete_require_arguments_without_modifying_image() {
+    let s = Scratch::new("empty-ops");
+    let image = s.image();
+    let before = fs::read(&image).unwrap();
+
+    for subcmd in ["write", "delete"] {
+        let out = run(&image, &[subcmd]);
+        assert!(
+            !out.status.success(),
+            "aurora-nvram {subcmd} with no args should fail"
+        );
+        assert_eq!(
+            fs::read(&image).unwrap(),
+            before,
+            "aurora-nvram {subcmd} with no args must not rewrite the NVRAM image"
+        );
+    }
+}
+
+#[test]
+fn invalid_arguments_fail_before_opening_device() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["write", "not-a-kv"], "MissingValue"),
+        (&["write", "common:bad=%+1"], "InvalidHex"),
+        (&["write", "common:=val"], "InvalidVariableName"),
+        (&["write", "bogus:key=val"], "UnknownPartition"),
+        (&["delete", "common:"], "InvalidVariableName"),
+        (&["delete", "common:a=b"], "InvalidVariableName"),
+        (&["read", "common:"], "InvalidVariableName"),
+        (&["read", "common:a=b"], "InvalidVariableName"),
+    ];
+    for (args, expected) in cases {
+        let out = Command::new(env!("CARGO_BIN_EXE_aurora-nvram"))
+            .args(["-d", "/nonexistent/aurora-nvram"])
+            .args(*args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "args={args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(expected),
+            "args={args:?}: expected {expected}, got: {err}"
+        );
+    }
+
+    // Missing subcommand must fail before opening the device.
+    let out = Command::new(env!("CARGO_BIN_EXE_aurora-nvram"))
+        .args(["-d", "/nonexistent/aurora-nvram"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("Open"), "missing subcommand opened device: {err}");
+}

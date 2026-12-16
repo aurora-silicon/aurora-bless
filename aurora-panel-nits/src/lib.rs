@@ -14,7 +14,7 @@
 
 use std::{
     borrow::Cow,
-    fs::{self, File},
+    fs,
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -107,8 +107,7 @@ pub fn read_nits_from(data: &[u8]) -> Result<Option<u32>> {
 
 /// The stored level on an NVRAM device, opened read-only.
 pub fn read_nits(device: &Path) -> Result<Option<u32>> {
-    let mut data = Vec::new();
-    File::open(device)?.read_to_end(&mut data)?;
+    let data = apple_nvram::read_active_image_path(device)?;
     read_nits_from(&data)
 }
 
