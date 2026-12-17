@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom},
     os::fd::AsFd,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     time::{Duration, Instant},
 };
@@ -42,15 +42,31 @@ struct Args {
     command: String,
 }
 
-fn parse_args() -> Option<Args> {
+fn valid_backlight_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\0')
+}
+
+fn parse_args_from<I>(mut args: I) -> Option<Args>
+where
+    I: Iterator<Item = String>,
+{
     let mut device = PathBuf::from(DEVICE);
     let mut backlight = BACKLIGHT.to_owned();
     let mut command = None;
-    let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "-d" | "--device" => device = args.next()?.into(),
-            "-b" | "--backlight" => backlight = args.next()?,
+            "-b" | "--backlight" => {
+                let name = args.next()?;
+                if !valid_backlight_name(&name) {
+                    return None;
+                }
+                backlight = name;
+            }
             "restore" | "save" | "watch" if command.is_none() => command = Some(a),
             _ => return None,
         }
@@ -60,6 +76,10 @@ fn parse_args() -> Option<Args> {
         backlight,
         command: command?,
     })
+}
+
+fn parse_args() -> Option<Args> {
+    parse_args_from(std::env::args().skip(1))
 }
 
 fn env_secs(name: &str, default: u64) -> Duration {
@@ -111,17 +131,26 @@ fn restore(args: &Args, bl: &Backlight) -> bool {
 /// Starts the panel at the stored level, once per boot. Until then nothing
 /// touches the level, so the panel keeps the boot loader's.
 fn restore_once(args: &Args, bl: &Backlight, stored: Option<u32>) -> bool {
-    if std::fs::OpenOptions::new()
+    restore_once_with(args, bl, stored, Path::new(RESTORED))
+}
+
+fn restore_once_with(args: &Args, bl: &Backlight, stored: Option<u32>, marker: &Path) -> bool {
+    match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(RESTORED)
-        .is_err()
+        .open(marker)
     {
-        return true;
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return true,
+        Err(e) => {
+            eprintln!("{}: {e}", marker.display());
+            return false;
+        }
     }
     let (max, current) = match (bl.max(), bl.level()) {
         (Ok(m), Ok(c)) => (m, c),
         (Err(e), _) | (_, Err(e)) => {
+            let _ = std::fs::remove_file(marker);
             eprintln!("{}: {e}", args.backlight);
             return false;
         }
@@ -137,6 +166,7 @@ fn restore_once(args: &Args, bl: &Backlight, stored: Option<u32>) -> bool {
     match bl.set_level(level) {
         Ok(()) => true,
         Err(e) => {
+            let _ = std::fs::remove_file(marker);
             eprintln!("{}: {e}", args.backlight);
             false
         }
@@ -270,5 +300,63 @@ fn watch(args: &Args, bl: &Backlight) -> bool {
     match limiter.flush() {
         Some(level) => store(args, level),
         None => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_once_does_not_mask_unwritable_marker() {
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-panel-nits-main-perm-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("brightness"), "100\n").unwrap();
+        std::fs::write(dir.join("max_brightness"), "525\n").unwrap();
+        let bl = Backlight::at(dir.clone());
+        let args = Args {
+            device: dir.join("nvram"),
+            backlight: "test".to_owned(),
+            command: "restore".to_owned(),
+        };
+        // Uncreatable marker parent (not AlreadyExists) must report failure.
+        let missing_marker = dir.join("missing/restored");
+        assert!(!restore_once_with(&args, &bl, Some(140), &missing_marker));
+
+        // Failure while reading/setting backlight removes the marker so a retry works.
+        let bad_bl_dir = dir.join("bad-bl");
+        std::fs::create_dir_all(&bad_bl_dir).unwrap();
+        let bad_bl = Backlight::at(bad_bl_dir);
+        let marker = dir.join("restored");
+        assert!(!restore_once_with(&args, &bad_bl, Some(140), &marker));
+        assert!(!marker.exists());
+
+        // Subsequent retry with a working backlight succeeds and creates the marker.
+        assert!(restore_once_with(&args, &bl, Some(140), &marker));
+        assert!(marker.exists());
+        assert_eq!(bl.level().unwrap(), 140);
+
+        // Once marked, a second restore is a no-op and returns true.
+        bl.set_level(200).unwrap();
+        assert!(restore_once_with(&args, &bl, Some(140), &marker));
+        assert_eq!(bl.level().unwrap(), 200);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parse_args_rejects_path_traversal_backlight_names() {
+        for bad in ["", ".", "..", "../etc", "foo/bar", "bad\0name"] {
+            let argv = ["-b", bad, "restore"].into_iter().map(str::to_owned);
+            assert!(parse_args_from(argv).is_none(), "accepted {bad:?}");
+        }
+        let argv = ["-b", "apple-panel-bl", "restore"].into_iter().map(str::to_owned);
+        let parsed = parse_args_from(argv).unwrap();
+        assert_eq!(parsed.backlight, "apple-panel-bl");
+        assert_eq!(parsed.command, "restore");
     }
 }

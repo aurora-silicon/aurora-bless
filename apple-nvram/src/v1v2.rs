@@ -396,6 +396,7 @@ impl Display for Partition<'_> {
 pub struct Nvram<'a> {
     pub partitions: [Partition<'a>; 2],
     pub active: usize,
+    generation_overflow: bool,
 }
 
 impl<'a> Nvram<'a> {
@@ -423,7 +424,11 @@ impl<'a> Nvram<'a> {
         }
         let active = if p1.generation > p2.generation { 0 } else { 1 };
         let partitions = [p1, p2];
-        Ok(Nvram { partitions, active })
+        Ok(Nvram {
+            partitions,
+            active,
+            generation_overflow: false,
+        })
     }
 
     pub fn partitions(&self) -> impl Iterator<Item = &Partition<'a>> {
@@ -433,6 +438,12 @@ impl<'a> Nvram<'a> {
 
 impl<'a> crate::Nvram<'a> for Nvram<'a> {
     fn serialize(&self) -> Result<Vec<u8>> {
+        if self.generation_overflow {
+            return Err(Error::ApplyError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "NVRAM v1/v2 generation counter reached u32::MAX; refusing rollover",
+            )));
+        }
         let mut v = Vec::with_capacity(self.partitions[0].size_bytes() * 2);
         self.partitions[0].serialize(&mut v)?;
         self.partitions[1].serialize(&mut v)?;
@@ -440,9 +451,17 @@ impl<'a> crate::Nvram<'a> for Nvram<'a> {
     }
     fn prepare_for_write(&mut self) {
         let inactive = 1 - self.active;
-        self.partitions[inactive] = self.partitions[self.active].clone();
-        self.partitions[inactive].generation += 1;
-        self.active = inactive;
+        match self.partitions[self.active].generation.checked_add(1) {
+            Some(next_gen) => {
+                self.partitions[inactive] = self.partitions[self.active].clone();
+                self.partitions[inactive].generation = next_gen;
+                self.active = inactive;
+                self.generation_overflow = false;
+            }
+            None => {
+                self.generation_overflow = true;
+            }
+        }
     }
     // fn active_part(&self) -> &Partition<'a> {
     //     &self.partitions[self.active]
@@ -678,5 +697,57 @@ mod tests {
                 .as_ref(),
             b"d"
         );
+    }
+
+    #[test]
+    fn test_prepare_for_write_rejects_u32_max_generation_without_touching_nor() {
+        struct RecordingWriter {
+            data: Vec<u8>,
+            erased: bool,
+            written: bool,
+        }
+        impl crate::NvramWriter for RecordingWriter {
+            fn erase_if_needed(&mut self, offset: u32, size: usize) -> std::io::Result<()> {
+                self.erased = true;
+                self.data[offset as usize..offset as usize + size].fill(0xff);
+                Ok(())
+            }
+            fn write_all(&mut self, offset: u32, buf: &[u8]) -> std::io::Result<()> {
+                self.written = true;
+                self.data[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+        }
+
+        let mut data = bank(u32::MAX);
+        data.extend_from_slice(&bank(1));
+        let orig = data.clone();
+        let mut nv = Nvram::parse(&data).unwrap();
+        crate::Nvram::prepare_for_write(&mut nv);
+        crate::Nvram::active_part_mut(&mut nv).insert_variable(
+            b"new",
+            Cow::Borrowed(b"val"),
+            VarType::Common,
+        );
+
+        let mut writer = RecordingWriter {
+            data: orig.clone(),
+            erased: false,
+            written: false,
+        };
+        let err = crate::Nvram::apply(&mut nv, &mut writer)
+            .expect_err("u32::MAX generation rollover must fail instead of wrapping to 0");
+        assert!(matches!(err, Error::ApplyError(_)), "{err:?}");
+        assert!(!writer.erased, "NOR must not be erased on generation overflow");
+        assert!(!writer.written, "NOR must not be written on generation overflow");
+        assert_eq!(writer.data, orig);
+        let reparsed = Nvram::parse(&writer.data).unwrap();
+        assert_eq!(reparsed.partitions[reparsed.active].generation, u32::MAX);
+        assert!(crate::Partition::get_variable(
+            &reparsed.partitions[reparsed.active],
+            b"new",
+            VarType::Common
+        )
+        .is_none());
     }
 }

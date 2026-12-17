@@ -134,7 +134,7 @@ impl<'a> crate::Nvram<'a> for Nvram<'a> {
     fn serialize(&self) -> crate::Result<Vec<u8>> {
         let mut v = Vec::with_capacity(self.partitions.len() * PARTITION_SIZE);
         for p in self.partitions() {
-            p.serialize(&mut v);
+            p.serialize(&mut v)?;
         }
         Ok(v)
     }
@@ -166,12 +166,12 @@ impl<'a> crate::Nvram<'a> for Nvram<'a> {
         if ap.total_used() <= ap.usable_size() {
             let offset = (self.active * PARTITION_SIZE) as u32;
             let mut data = Vec::with_capacity(ap.header.size());
-            ap.serialize(&mut data);
+            ap.serialize(&mut data)?;
             w.write_all(offset, &data)
                 .map_err(|e| Error::ApplyError(e))?;
         } else {
             // must only clone 0x7F variables to the next partition
-            let cloned = ap.clone_active();
+            let cloned = ap.clone_active()?;
             // we could still have too many active variables: check against the
             // declared store size before erasing the target bank or mutating state
             if cloned.total_used() > cloned.header.size() {
@@ -180,7 +180,7 @@ impl<'a> crate::Nvram<'a> for Nvram<'a> {
             let new_active = (self.active + 1) % self.partitions.len();
             let offset = (new_active * PARTITION_SIZE) as u32;
             let mut data = Vec::with_capacity(cloned.header.size());
-            cloned.serialize(&mut data);
+            cloned.serialize(&mut data)?;
             if !self.partitions[new_active].empty() {
                 w.erase_if_needed(offset, PARTITION_SIZE)
                     .map_err(|e| Error::ApplyError(e))?;
@@ -250,7 +250,13 @@ impl<'a> Partition<'a> {
 
                 let k_begin = offset + VAR_HEADER_SIZE;
                 let k_end = k_begin + v_header.name_size as usize;
+                if nvr[k_end - 1] != 0 {
+                    return Err(V3Error::ParseError);
+                }
                 let key = &nvr[k_begin..k_end - 1];
+                if key.contains(&0) {
+                    return Err(V3Error::ParseError);
+                }
 
                 let v_begin = k_end;
                 let v_end = v_begin + v_header.data_size as usize;
@@ -352,7 +358,10 @@ impl<'a> Partition<'a> {
         self.empty_region_end
     }
 
-    fn serialize(&self, v: &mut Vec<u8>) {
+    fn serialize(&self, v: &mut Vec<u8>) -> crate::Result<()> {
+        if self.total_used() > self.header.size() {
+            return Err(Error::SectionTooBig);
+        }
         let start_size = v.len();
         self.header.serialize(v);
         // Here we actually want to iterate over all versions of variables so we use the struct field directly.
@@ -360,22 +369,30 @@ impl<'a> Partition<'a> {
             var.serialize(v);
         }
         let my_size = v.len() - start_size;
-        debug_assert!(v.len() == self.total_used());
+        debug_assert_eq!(my_size, self.total_used());
 
-        // padding
-        for _ in 0..(self.header.size() - my_size) {
-            v.push(0xFF);
-        }
+        let pad = self
+            .header
+            .size()
+            .checked_sub(my_size)
+            .ok_or(Error::SectionTooBig)?;
+        v.resize(v.len() + pad, 0xFF);
+        Ok(())
     }
 
     fn variables(&self) -> impl Iterator<Item = &Variable<'a>> {
         self.values.iter().filter(|v| v.header.state == VAR_ADDED)
     }
 
-    fn clone_active(&self) -> Partition<'a> {
+    fn clone_active(&self) -> crate::Result<Partition<'a>> {
         let mut header = self.header.clone();
-        header.generation += 1;
-        Partition {
+        header.generation = header.generation.checked_add(1).ok_or_else(|| {
+            Error::ApplyError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "NVRAM v3 generation counter reached u32::MAX; refusing rollover",
+            ))
+        })?;
+        Ok(Partition {
             header,
             values: self
                 .values
@@ -389,7 +406,7 @@ impl<'a> Partition<'a> {
                 })
                 .collect(),
             empty_region_end: self.header.size(),
-        }
+        })
     }
 }
 
@@ -536,7 +553,9 @@ pub struct Variable<'a> {
 
 impl<'a> Variable<'a> {
     fn size(&self) -> usize {
-        VAR_HEADER_SIZE + (self.header.name_size + self.header.data_size) as usize
+        VAR_HEADER_SIZE
+            .saturating_add(self.header.name_size as usize)
+            .saturating_add(self.header.data_size as usize)
     }
 
     fn typ(&self) -> VarType {
@@ -1234,6 +1253,99 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_serialize_multi_bank_roundtrip() -> crate::Result<()> {
+        let mut data = empty_nvram(2);
+        data[PARTITION_SIZE..PARTITION_SIZE + STORE_HEADER_SIZE].copy_from_slice(store_header());
+        data[PARTITION_SIZE + 8..PARTITION_SIZE + 12].copy_from_slice(&2u32.to_le_bytes());
+        let nv = Nvram::parse(&data)?;
+        let out = nv.serialize()?;
+        assert_eq!(out.len(), 2 * PARTITION_SIZE);
+        let reparsed = Nvram::parse(&out)?;
+        assert_eq!(reparsed.active, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_serialize_oversized_returns_section_too_big() -> crate::Result<()> {
+        let data = empty_nvram(1);
+        let mut nv = Nvram::parse(&data)?;
+        let big = vec![b'x'; PARTITION_SIZE];
+        nv.active_part_mut()
+            .insert_variable(b"huge", Cow::Owned(big), VarType::Common);
+        assert!(matches!(nv.serialize(), Err(Error::SectionTooBig)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_variable_name_requires_single_trailing_nul() {
+        // Missing trailing NUL in key name must be rejected rather than silently truncating.
+        let mut data = empty_nvram(1);
+        let value = b"ok";
+        let crc = crc32fast::hash(value);
+        let off = STORE_HEADER_SIZE;
+        data[off..off + 2].copy_from_slice(&VARIABLE_DATA.to_le_bytes());
+        data[off + 2] = VAR_ADDED;
+        data[off + 8..off + 12].copy_from_slice(&4u32.to_le_bytes());
+        data[off + 12..off + 16].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        data[off + 16..off + 32].copy_from_slice(APPLE_COMMON_VARIABLE_GUID);
+        data[off + 32..off + 36].copy_from_slice(&crc.to_le_bytes());
+        data[off + 36..off + 40].copy_from_slice(b"abcd"); // missing NUL
+        data[off + 40..off + 42].copy_from_slice(value);
+        assert!(Nvram::parse(&data).is_err());
+
+        // Embedded interior NUL must also be rejected.
+        data[off + 36..off + 40].copy_from_slice(b"a\0c\0");
+        assert!(Nvram::parse(&data).is_err());
+    }
+
+    #[test]
+    fn test_generation_overflow_refuses_rollover_without_touching_nor() -> crate::Result<()> {
+        struct RecordingWriter {
+            data: Vec<u8>,
+            erased: bool,
+            written: bool,
+        }
+        impl NvramWriter for RecordingWriter {
+            fn erase_if_needed(&mut self, offset: u32, size: usize) -> std::io::Result<()> {
+                self.erased = true;
+                self.data[offset as usize..offset as usize + size].fill(0xff);
+                Ok(())
+            }
+            fn write_all(&mut self, offset: u32, buf: &[u8]) -> std::io::Result<()> {
+                self.written = true;
+                self.data[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+        }
+
+        let mut data = empty_nvram(2);
+        data[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        // Place a non-0xFF sentinel near the start of bank 0 so inserting a
+        // variable forces a bank rollover to bank 1.
+        data[STORE_HEADER_SIZE + 8] = 0x00;
+        let orig = data.clone();
+        let mut nv = Nvram::parse(&data)?;
+        nv.active_part_mut()
+            .insert_variable(b"boot-test", Cow::Borrowed(b"val"), VarType::Common);
+
+        let mut writer = RecordingWriter {
+            data: orig.clone(),
+            erased: false,
+            written: false,
+        };
+        let err = nv
+            .apply(&mut writer)
+            .expect_err("u32::MAX generation rollover must fail instead of wrapping to 0");
+        assert!(matches!(err, Error::ApplyError(_)), "{err:?}");
+        assert!(!writer.erased, "NOR must not be erased on generation overflow");
+        assert!(!writer.written, "NOR must not be written on generation overflow");
+        assert_eq!(writer.data, orig);
+        let reparsed = Nvram::parse(&writer.data)?;
+        assert_eq!(reparsed.active, 0);
+        assert_eq!(reparsed.active_part().generation(), u32::MAX);
+        Ok(())
+    }
     struct CountingReader {
         inner: std::io::Cursor<Vec<u8>>,
         bytes_read: usize,
@@ -1279,7 +1391,7 @@ mod tests {
         };
         crate::Partition::insert_variable(&mut p, key, Cow::Borrowed(val), VarType::System);
         let mut out = Vec::with_capacity(PARTITION_SIZE);
-        p.serialize(&mut out);
+        p.serialize(&mut out).unwrap();
         out
     }
 

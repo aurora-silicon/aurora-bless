@@ -68,7 +68,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub fn parse_nits(value: &[u8]) -> Option<u32> {
     let text = std::str::from_utf8(value).ok()?.trim_end_matches('\0').trim();
     let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))?;
-    if hex.is_empty() || hex.len() > 8 {
+    if hex.is_empty() || hex.len() > 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let fixed = u32::from_str_radix(hex, 16).ok()?;
@@ -84,7 +84,7 @@ pub fn format_nits(nits: u32) -> Vec<u8> {
 /// The level to start the panel at for a stored level and the device maximum.
 pub fn clamp_restore(nits: u32, max: u32) -> u32 {
     if nits == 0 {
-        let floor = (max * RESTORE_FLOOR_PERCENT / 100).max(1);
+        let floor = ((u64::from(max) * u64::from(RESTORE_FLOOR_PERCENT) / 100) as u32).max(1);
         return floor.min(max);
     }
     nits.min(max)
@@ -125,12 +125,13 @@ pub fn store_nits(device: &Path, nits: u32) -> Result<bool> {
     let mut data = Vec::new();
     file.seek(SeekFrom::Start(0))?;
     file.read_to_end(&mut data)?;
-    let value = format_nits(nits);
+    let clamped = nits.min(0xffff);
+    let value = format_nits(clamped);
     let mut nv = nvram_parse(&data)?;
     nv.prepare_for_write();
     let part = nv.active_part_mut();
     if let Some(v) = part.get_variable(VARIABLE, VarType::System) {
-        if parse_nits(&v.value()) == Some(nits) {
+        if parse_nits(&v.value()) == Some(clamped) {
             return Ok(false);
         }
     }
@@ -225,11 +226,11 @@ impl Limiter {
     /// When the pending level is due, if one is pending.
     pub fn deadline(&self) -> Option<Instant> {
         let (_, since) = self.pending?;
-        let settled = since + self.debounce;
-        Some(match self.last_write {
-            Some(last) => settled.max(last + self.interval),
-            None => settled,
-        })
+        let settled = since.checked_add(self.debounce)?;
+        match self.last_write {
+            Some(last) => Some(settled.max(last.checked_add(self.interval)?)),
+            None => Some(settled),
+        }
     }
 
     /// The level to write now, if one is due.
@@ -275,7 +276,16 @@ mod tests {
 
     #[test]
     fn unknown_forms_are_refused() {
-        for v in [&b""[..], b"140", b"0x", b"0x1234567890", b"\x00\x00\x8c\x00", b"0xzz"] {
+        for v in [
+            &b""[..],
+            b"140",
+            b"0x",
+            b"0x+008c00",
+            b"0x-008c00",
+            b"0x1234567890",
+            b"\x00\x00\x8c\x00",
+            b"0xzz",
+        ] {
             assert_eq!(parse_nits(v), None, "{v:?}");
         }
     }
@@ -290,6 +300,7 @@ mod tests {
         assert_eq!(clamp_restore(9000, 525), 525);
         assert_eq!(clamp_restore(0, 10), 1);
         assert_eq!(clamp_restore(5, 0), 0);
+        assert_eq!(clamp_restore(0, u32::MAX), ((u64::from(u32::MAX) * 5) / 100) as u32);
     }
 
     #[test]
@@ -461,5 +472,33 @@ mod tests {
         bl.set_level(140).unwrap();
         assert_eq!(bl.level().unwrap(), 140);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn store_nits_clamped_value_is_idempotent() {
+        let dir = tempdir("clamped");
+        let nv = image(&dir, 2);
+        assert!(store_nits(&nv, 70_000).unwrap());
+        assert_eq!(read_nits(&nv).unwrap(), Some(0xffff));
+        let before = fs::read(&nv).unwrap();
+        // Repeating a value above 0xffff must not trigger redundant NVRAM writes.
+        assert!(!store_nits(&nv, 70_000).unwrap());
+        assert_eq!(fs::read(&nv).unwrap(), before);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn limiter_handles_huge_durations_without_panicking() {
+        let t = Instant::now();
+        let mut l = Limiter::new(Duration::from_secs(u64::MAX), Duration::from_secs(60), None);
+        l.observe(100, t);
+        assert_eq!(l.deadline(), None);
+        assert_eq!(l.due(t), None);
+
+        let mut l2 = Limiter::new(Duration::from_secs(1), Duration::from_secs(u64::MAX), None);
+        l2.observe(100, t);
+        l2.wrote(100, t, false);
+        assert_eq!(l2.deadline(), None);
+        assert_eq!(l2.due(t), None);
     }
 }
