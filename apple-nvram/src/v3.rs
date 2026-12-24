@@ -485,6 +485,15 @@ impl<'a> crate::Partition<'a> for Partition<'a> {
     fn variables(&self) -> Box<dyn Iterator<Item = &dyn crate::Variable<'a>> + '_> {
         Box::new(self.variables().map(|e| e as &dyn crate::Variable<'a>))
     }
+
+    fn damaged(&self) -> Vec<String> {
+        self.values
+            .iter()
+            .filter(|v| v.header.state == VAR_ADDED && !v.live())
+            .filter(|v| crate::Partition::get_variable(self, &v.key, v.typ()).is_none())
+            .map(|v| format!("{}:{}", v.typ(), String::from_utf8_lossy(&v.key)))
+            .collect()
+    }
 }
 
 impl Display for Partition<'_> {

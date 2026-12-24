@@ -108,6 +108,66 @@ fn reads_do_not_need_write_access() {
 }
 
 #[test]
+fn a_damaged_variable_is_named_until_it_is_written_again() {
+    let s = Scratch::new("damaged");
+    let image = s.image();
+    stdout(&run(
+        &image,
+        &["write", "common:aurora-test=on", "common:other=1"],
+    ));
+    let mut data = fs::read(&image).unwrap();
+    let at = data.windows(2).position(|w| w == b"on").unwrap();
+    data[at] ^= 1;
+    fs::write(&image, &data).unwrap();
+
+    let warning = |args: &[&str]| {
+        let out = run(&image, args);
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let out = run(&image, &["read", "common:aurora-test"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("common:aurora-test is damaged"), "{err}");
+    assert!(warning(&["read", "common:other"]).contains("common:aurora-test is damaged"));
+    assert!(warning(&["write", "common:other=2"]).contains("common:aurora-test is damaged"));
+    let damaged = fs::read(&image).unwrap();
+    assert_eq!(warning(&["delete", "common:aurora-test"]), "");
+    assert_eq!(warning(&["read", "common:other"]), "");
+    fs::write(&image, damaged).unwrap();
+    assert_eq!(warning(&["write", "common:aurora-test=on"]), "");
+    assert_eq!(
+        stdout(&run(
+            &image,
+            &["read", "common:aurora-test", "common:other"]
+        )),
+        "common:aurora-test=on\ncommon:other=2\n"
+    );
+}
+
+#[test]
+fn a_damaged_variable_is_named_when_the_next_bank_drops_it() {
+    let s = Scratch::new("dropped");
+    let image = s.image();
+    let half = |c: &str| format!("common:big={}", c.repeat(40_000));
+    stdout(&run(
+        &image,
+        &["write", "common:aurora-test=on", &half("x")],
+    ));
+    let mut data = fs::read(&image).unwrap();
+    let at = data.windows(2).position(|w| w == b"on").unwrap();
+    data[at] ^= 1;
+    fs::write(&image, &data).unwrap();
+
+    let out = run(&image, &["write", &half("y")]);
+    assert!(out.status.success());
+    assert_eq!(&fs::read(&image).unwrap()[BANK_SIZE..][..4], b"3VVN");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("common:aurora-test is damaged"), "{err}");
+    assert!(run(&image, &["read"]).stderr.is_empty());
+}
+
+#[test]
 fn missing_variable_fails_without_a_panic() {
     let s = Scratch::new("missing");
     let image = s.image();

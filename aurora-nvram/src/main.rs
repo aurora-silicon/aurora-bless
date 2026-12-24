@@ -130,6 +130,21 @@ fn real_main() -> Result<()> {
     }
     .map_err(|e| Error::Open(device.clone(), e))?;
     let mut nv = nvram_parse(&data)?;
+    // Before a write: a damaged record is not carried over to the next bank, so
+    // it cannot be named afterwards. What is written or deleted now is repaired.
+    let given: Vec<String> = match &op {
+        Op::Read(_) => Vec::new(),
+        Op::Write(vars) => vars.iter().map(|(t, n, _)| format!("{t}:{n}")).collect(),
+        Op::Delete(vars) => vars.iter().map(|(t, n)| format!("{t}:{n}")).collect(),
+    };
+    for name in nv.active_part_mut().damaged() {
+        if !given.contains(&name) {
+            eprintln!(
+                "warning: {name} is damaged: its value does not match its checksum, \
+                 it counts as not set"
+            );
+        }
+    }
     match op {
         Op::Read(Some(vars)) => {
             let active = nv.active_part_mut();
