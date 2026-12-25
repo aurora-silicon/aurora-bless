@@ -38,8 +38,9 @@ it to reload.
 - A network that already has a profile made on Linux (any other keyfile with
   the same SSID) is left alone.
 - A profile written before only gets its key replaced when macOS has a new
-  one; settings changed on Linux are kept. Networks removed in macOS are not
-  removed on Linux.
+  one; settings changed on Linux are kept. If the password was moved out of
+  the profile on Linux (kept in the keyring or asked for every time), it is
+  not written back. Networks removed in macOS are not removed on Linux.
 - Keys are never printed or logged.
 
 ## The NVRAM records
