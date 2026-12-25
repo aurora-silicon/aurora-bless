@@ -717,6 +717,12 @@ mod tests {
                 self.data[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
                 Ok(())
             }
+            fn verify(&mut self, offset: u32, buf: &[u8]) -> std::io::Result<()> {
+                match self.data[offset as usize..].starts_with(buf) {
+                    true => Ok(()),
+                    false => Err(std::io::ErrorKind::InvalidData.into()),
+                }
+            }
         }
 
         let mut data = bank(u32::MAX);

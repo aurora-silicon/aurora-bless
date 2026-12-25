@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::unix::{
         fs::{FileTypeExt, MetadataExt},
         io::AsRawFd,
@@ -100,7 +100,7 @@ fn erase_info_for_range(
 
 impl<T> NvramWriter for T
 where
-    T: Seek + Write + AsRawFd,
+    T: Read + Seek + Write + AsRawFd,
 {
     fn erase_if_needed(&mut self, offset: u32, size: usize) -> std::io::Result<()> {
         if erase_info_for_range(offset, size, None)?.is_none() {
@@ -124,6 +124,19 @@ where
         self.seek(SeekFrom::Start(offset as u64))?;
         self.write_all(buf)?;
 
+        Ok(())
+    }
+
+    fn verify(&mut self, offset: u32, buf: &[u8]) -> std::io::Result<()> {
+        let mut found = vec![0; buf.len()];
+        self.seek(SeekFrom::Start(offset as u64))?;
+        self.read_exact(&mut found)?;
+        if found != buf {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("NVRAM at {offset:#x} reads back differently than written"),
+            ));
+        }
         Ok(())
     }
 }

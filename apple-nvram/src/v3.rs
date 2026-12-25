@@ -15,6 +15,9 @@ const VARIABLE_DATA: u16 = 0x55AA;
 const PARTITION_SIZE: usize = 0x10000;
 const STORE_HEADER_SIZE: usize = 24;
 const VAR_HEADER_SIZE: usize = 36;
+/// Bytes of `VARIABLE_STORE_SIGNATURE` and `VARIABLE_DATA`. A reader ignores a bank or a record without them.
+const STORE_MARK: usize = 4;
+const VAR_MARK: usize = 2;
 const VAR_ADDED: u8 = 0x7F;
 const VAR_IN_DELETED_TRANSITION: u8 = 0xFE;
 const VAR_DELETED: u8 = 0xFD;
@@ -65,6 +68,20 @@ impl<T> Slot<T> {
             _ => false,
         }
     }
+}
+
+/// Write `data`, its first `mark` bytes last and only if the rest reads back right.
+/// No reader looks at the rest without them, so a write that is cut short changes nothing.
+fn write_marked(
+    w: &mut dyn crate::NvramWriter,
+    offset: usize,
+    data: &[u8],
+    mark: usize,
+) -> std::io::Result<()> {
+    let rest = (offset + mark) as u32;
+    w.write_all(rest, &data[mark..])?;
+    w.verify(rest, &data[mark..])?;
+    w.write_all(offset as u32, &data[..mark])
 }
 
 #[derive(Debug)]
@@ -164,11 +181,20 @@ impl<'a> crate::Nvram<'a> for Nvram<'a> {
 
         // if total size is too big, copy added variables to the next bank
         if ap.total_used() <= ap.usable_size() {
-            let offset = (self.active * PARTITION_SIZE) as u32;
+            let offset = self.active * PARTITION_SIZE;
+            let used = ap.total_used();
             let mut data = Vec::with_capacity(ap.header.size());
             ap.serialize(&mut data)?;
-            w.write_all(offset, &data)
-                .map_err(|e| Error::ApplyError(e))?;
+            // New records first, then the state of those they replace: a value
+            // is there at any time, also if the write is cut short.
+            let (stored, added) = data[..used].split_at(ap.stored_end);
+            if !added.is_empty() {
+                write_marked(w, offset + stored.len(), added, VAR_MARK)
+                    .map_err(Error::ApplyError)?;
+            }
+            w.write_all(offset as u32, stored)
+                .map_err(Error::ApplyError)?;
+            self.partitions[self.active].as_mut().unwrap().stored_end = used;
         } else {
             // must only clone 0x7F variables to the next partition
             let cloned = ap.clone_active()?;
@@ -178,15 +204,14 @@ impl<'a> crate::Nvram<'a> for Nvram<'a> {
                 return Err(Error::SectionTooBig);
             }
             let new_active = (self.active + 1) % self.partitions.len();
-            let offset = (new_active * PARTITION_SIZE) as u32;
+            let offset = new_active * PARTITION_SIZE;
             let mut data = Vec::with_capacity(cloned.header.size());
             cloned.serialize(&mut data)?;
             if !self.partitions[new_active].empty() {
-                w.erase_if_needed(offset, PARTITION_SIZE)
-                    .map_err(|e| Error::ApplyError(e))?;
+                w.erase_if_needed(offset as u32, PARTITION_SIZE)
+                    .map_err(Error::ApplyError)?;
             }
-            w.write_all(offset, &data)
-                .map_err(|e| Error::ApplyError(e))?;
+            write_marked(w, offset, &data, STORE_MARK).map_err(Error::ApplyError)?;
             self.partitions[new_active] = Slot::Valid(cloned);
             self.active = new_active;
         }
@@ -199,6 +224,8 @@ pub struct Partition<'a> {
     pub header: StoreHeader<'a>,
     pub values: Vec<Variable<'a>>,
     empty_region_end: usize,
+    /// End of the records that the bank already holds.
+    stored_end: usize,
 }
 
 #[derive(Debug)]
@@ -216,9 +243,10 @@ impl<'a> Partition<'a> {
             // bank contains more bytes.
             let nvr = &nvr[..header.size()];
             let mut offset = STORE_HEADER_SIZE;
-            let mut values = Vec::new();
+            let mut values: Vec<Variable> = Vec::new();
             // one byte past the last 0xFF or the end of partition
             let mut empty_region_end = header.size();
+            let mut stored_end = offset;
 
             while offset + VAR_HEADER_SIZE < header.size() {
                 let mut empty = true;
@@ -272,7 +300,18 @@ impl<'a> Partition<'a> {
                     value: Cow::Borrowed(value),
                 };
 
+                // A write that was cut short can leave two valid records of a
+                // variable. The newer one counts, as in macOS.
+                if v.header.state == VAR_ADDED {
+                    for old in &mut values {
+                        if old.key == v.key && old.header.guid == v.header.guid {
+                            old.header.state &= VAR_DELETED & VAR_IN_DELETED_TRANSITION;
+                        }
+                    }
+                }
+
                 offset += v.size();
+                stored_end = offset;
                 values.push(v);
             }
 
@@ -280,6 +319,7 @@ impl<'a> Partition<'a> {
                 header,
                 values,
                 empty_region_end,
+                stored_end,
             })
         } else {
             match nvr.iter().copied().try_for_each(|v| match v {
@@ -392,19 +432,11 @@ impl<'a> Partition<'a> {
                 "NVRAM v3 generation counter reached u32::MAX; refusing rollover",
             ))
         })?;
+        let values: Vec<_> = self.variables().cloned().collect();
         Ok(Partition {
             header,
-            values: self
-                .values
-                .iter()
-                .filter_map(|v| {
-                    if v.header.state == VAR_ADDED {
-                        Some(v.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect(),
+            stored_end: STORE_HEADER_SIZE + values.iter().map(Variable::size).sum::<usize>(),
+            values,
             empty_region_end: self.header.size(),
         })
     }
@@ -755,6 +787,10 @@ mod tests {
         data: Vec<u8>,
         erase_count: usize,
         fail_erase: bool,
+        /// Bytes to program until the power goes.
+        power: usize,
+        /// This byte can't be programmed.
+        stuck: Option<usize>,
     }
 
     impl TestNvram {
@@ -763,6 +799,8 @@ mod tests {
                 data,
                 erase_count: 0,
                 fail_erase: false,
+                power: usize::MAX,
+                stuck: None,
             }
         }
 
@@ -784,16 +822,23 @@ mod tests {
         }
 
         fn write_all(&mut self, offset: u32, buf: &[u8]) -> std::io::Result<()> {
-            for (d, s) in self
-                .data
-                .iter_mut()
-                .skip(offset as usize)
-                .take(buf.len())
-                .zip(buf.iter().copied())
-            {
-                *d &= s;
+            for (i, s) in (offset as usize..).zip(buf.iter().copied()) {
+                if s == 0xFF {
+                    continue;
+                }
+                self.power = self.power.checked_sub(1).ok_or(std::io::ErrorKind::Other)?;
+                if self.stuck != Some(i) {
+                    self.data[i] &= s;
+                }
             }
             Ok(())
+        }
+
+        fn verify(&mut self, offset: u32, buf: &[u8]) -> std::io::Result<()> {
+            match self.data[offset as usize..].starts_with(buf) {
+                true => Ok(()),
+                false => Err(std::io::ErrorKind::InvalidData.into()),
+            }
         }
     }
 
@@ -1317,6 +1362,12 @@ mod tests {
                 self.data[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
                 Ok(())
             }
+            fn verify(&mut self, offset: u32, buf: &[u8]) -> std::io::Result<()> {
+                match self.data[offset as usize..].starts_with(buf) {
+                    true => Ok(()),
+                    false => Err(std::io::ErrorKind::InvalidData.into()),
+                }
+            }
         }
 
         let mut data = empty_nvram(2);
@@ -1345,6 +1396,86 @@ mod tests {
         assert_eq!(reparsed.active, 0);
         assert_eq!(reparsed.active_part().generation(), u32::MAX);
         Ok(())
+    }
+
+    fn value(data: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+        let nv = Nvram::parse(data).unwrap();
+        let v = nv.active_part().get_variable(key, VarType::Common);
+        v.map(|v| v.value().into_owned())
+    }
+
+    /// Change "a" and add "new" in a store that also has "b", with `power` bytes left.
+    fn change(start: &[u8], power: usize, stuck: Option<usize>) -> (Vec<u8>, bool) {
+        let mut nvr = TestNvram::new(start.to_owned());
+        (nvr.power, nvr.stuck) = (power, stuck);
+        let mut nv = Nvram::parse(start).unwrap();
+        for (k, v) in [(b"a".as_slice(), b"after!".as_slice()), (b"new", b"1")] {
+            nv.active_part_mut()
+                .insert_variable(k, Cow::Borrowed(v), VarType::Common);
+        }
+        let done = nv.apply(&mut nvr).is_ok();
+        (nvr.data, done)
+    }
+
+    /// One store with room for the change, one that has to go to the next bank.
+    fn stores() -> [Vec<u8>; 2] {
+        [0, PARTITION_SIZE - 300].map(|fill| {
+            let mut nvr = TestNvram::new(empty_nvram(2));
+            let empty = nvr.data.clone();
+            let mut nv = Nvram::parse(&empty).unwrap();
+            // Replaced twice, so that it takes room but isn't copied to the next bank.
+            let fill = vec![b'x'; fill / 2];
+            for (k, v) in [
+                (b"a".as_slice(), b"before".as_slice()),
+                (b"b", b"kept"),
+                (b"fill", &fill),
+                (b"fill", &fill),
+                (b"fill", b""),
+            ] {
+                nv.active_part_mut()
+                    .insert_variable(k, Cow::Borrowed(v), VarType::Common);
+                nv.apply(&mut nvr).unwrap();
+            }
+            assert_eq!(nv.active, 0);
+            nvr.data
+        })
+    }
+
+    #[test]
+    fn test_interrupted_write_loses_nothing() {
+        for (start, active) in stores().iter().zip([0, 1]) {
+            let mut seen = [0; 2];
+            for power in 0.. {
+                let (data, done) = change(start, power, None);
+                assert!(!done || Nvram::parse(&data).unwrap().active == active);
+                assert_eq!(value(&data, b"b").as_deref(), Some(&b"kept"[..]), "{power}");
+                match (value(&data, b"a").as_deref(), value(&data, b"new")) {
+                    (Some(b"before"), None) if !done => seen[0] += 1,
+                    (Some(b"after!"), Some(_)) => seen[1] += 1,
+                    v => panic!("{v:?} after {power} bytes"),
+                }
+                // The next write works, whatever this one left behind.
+                let (data, _) = change(&data, usize::MAX, None);
+                assert_eq!(value(&data, b"a").as_deref(), Some(&b"after!"[..]));
+                if done {
+                    break;
+                }
+            }
+            assert!(seen[0] > 50 && seen[1] > 0, "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn test_flash_error_keeps_the_old_value() {
+        for (start, bank) in stores().iter().zip([0, 1]) {
+            let good = change(start, usize::MAX, None).0;
+            let at = good.windows(6).rposition(|w| w == b"after!").unwrap();
+            assert_eq!(at / PARTITION_SIZE, bank);
+            let (data, done) = change(start, usize::MAX, Some(at));
+            assert!(!done);
+            assert_eq!(value(&data, b"a").as_deref(), Some(&b"before"[..]));
+            assert_eq!(value(&data, b"b").as_deref(), Some(&b"kept"[..]));
+        }
     }
     struct CountingReader {
         inner: std::io::Cursor<Vec<u8>>,
@@ -1388,6 +1519,7 @@ mod tests {
             },
             values: Vec::new(),
             empty_region_end: PARTITION_SIZE,
+            stored_end: STORE_HEADER_SIZE,
         };
         crate::Partition::insert_variable(&mut p, key, Cow::Borrowed(val), VarType::System);
         let mut out = Vec::with_capacity(PARTITION_SIZE);
