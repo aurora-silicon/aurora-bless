@@ -18,6 +18,8 @@ const STATE_DIR: &str = "/var/lib/aurora-wifisync";
 /// In the state directory once the files written before imported networks
 /// had a priority have been given one.
 const PRIORITIES_ADDED: &str = "priorities-added";
+/// In the state directory: fingerprints of the keys last imported.
+const IMPORTED_KEYS: &str = "imported-keys";
 
 fn main() -> ExitCode {
     match real_main() {
@@ -88,6 +90,12 @@ fn real_main() -> Result<(), String> {
                 .mode(0o700)
                 .create(dir)
                 .map_err(|e| format!("{}: {e}", dir.display()))?;
+            let keys_path = state.join(IMPORTED_KEYS);
+            // Without the record every key counts as new.
+            let mut keys = nm::ImportedKeys::load(&keys_path).unwrap_or_else(|e| {
+                eprintln!("{}: {e}", keys_path.display());
+                Default::default()
+            });
             let linux = nm::linux_ssids(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             // The network macOS was last on is tried first among the imported ones.
             let last: Vec<Vec<u8>> = current
@@ -100,7 +108,7 @@ fn real_main() -> Result<(), String> {
             let mut changed = false;
             for net in &nets {
                 let priority = if last.contains(&net.ssid) { nm::CURRENT_PRIORITY } else { nm::PRIORITY };
-                match nm::sync_network(dir, net, &linux, priority) {
+                match nm::sync_new_key(dir, net, &linux, priority, &mut keys) {
                     Ok(nm::Outcome::Added) => {
                         println!("{}: added", net.ssid_lossy());
                         changed = true;
@@ -137,6 +145,9 @@ fn real_main() -> Result<(), String> {
                 // Whether the pass ran before cannot be told, so it does
                 // not run: it would lower a priority set to 0 on Linux.
                 Err(e) => eprintln!("{}: {e}", done.display()),
+            }
+            if let Err(e) = keys.save(&keys_path) {
+                eprintln!("{}: {e}", keys_path.display());
             }
             if changed && dir == Path::new(NM_DIR) {
                 reload_networkmanager();
