@@ -128,7 +128,7 @@ fn real_main() -> Result<(), String> {
                 }
             }
             if unknown {
-                eprintln!("Wi-Fi security type unavailable or ambiguous for some imports. New secured profiles use NetworkManager's WPA2/WPA3 personal mode. Retry sync in range for SAE-only.");
+                eprintln!("Wi-Fi security type unavailable or ambiguous for some imports. New secured profiles use NetworkManager's WPA2/WPA3 personal mode. For known WPA3-only networks, verify the profile uses SAE.");
             }
             // Only once: NetworkManager leaves its default priority 0 out of
             // the files it writes, so after this a file without a priority is

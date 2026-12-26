@@ -67,6 +67,11 @@ networks use NetworkManager's `wpa-psk` personal mode.
 If the cache is unavailable, incomplete or inconsistent, or the network
 is out of range, sync warns and defaults new secured profiles to
 `wpa-psk`. An alternate output directory always uses this offline path.
+NetworkManager 1.58 with iwd 3.12 can report PSK even on SAE-only
+networks. When iwd is running or its status is unknown, a PSK-only
+report therefore triggers the same warning. This can also happen if
+iwd serves another radio. Use an explicit SAE profile for a known
+WPA3-only network if the backend cannot distinguish it.
 Retry sync in range to upgrade an unchanged generated profile. Existing
 SAE settings are kept when the cache changes. Linux-managed profiles
 take precedence.

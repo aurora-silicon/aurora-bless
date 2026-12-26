@@ -21,7 +21,7 @@ impl Cache {
         self.0.get(ssid).copied().flatten()
     }
 
-    fn observe(&mut self, props: &PropMap) {
+    fn observe(&mut self, props: &PropMap, iwd: bool) {
         let Some(ssid) = prop_cast::<Vec<u8>>(props, "Ssid") else {
             return;
         };
@@ -31,6 +31,8 @@ impl Cache {
         ) {
             (Some(wpa), Some(rsn)) => match (wpa | rsn) & !0xff {
                 SAE if rsn & SAE != 0 => Some(Mode::Sae),
+                // NM 1.58 with iwd 3.12 reports PSK even for an SAE-only AP.
+                PSK if iwd => None,
                 flags if flags == PSK || flags == PSK | SAE => Some(Mode::Personal),
                 _ => None,
             },
@@ -47,20 +49,16 @@ impl Cache {
             .or_insert(mode);
     }
 
-    fn snapshot<'a>(objects: impl Iterator<Item = &'a HashMap<String, PropMap>>) -> (Self, bool) {
-        let mut cache = Self::default();
+    fn ready<'a>(objects: impl Iterator<Item = &'a HashMap<String, PropMap>>) -> bool {
         let mut found_radio = false;
         let mut all_ready = true;
         for obj in objects {
-            if let Some(ap) = obj.get(AP) {
-                cache.observe(ap);
-            }
             if let Some(wifi) = obj.get(WIFI) {
                 found_radio = true;
                 all_ready &= prop_cast::<i64>(wifi, "LastScan").is_some_and(|v| *v >= 0);
             }
         }
-        (cache, found_radio && all_ready)
+        found_radio && all_ready
     }
 
     pub fn read() -> Result<Self, dbus::Error> {
@@ -73,13 +71,20 @@ impl Cache {
         // At startup NM may still be completing its first ordinary scan.
         for attempt in 0..=4 {
             let objects = proxy.get_managed_objects()?;
-            let (cache, ready) = Self::snapshot(objects.values());
-            if ready {
-                return Ok(cache);
-            }
-            // An inactive adapter may never scan. Keep the APs we did see.
-            if attempt == 4 {
-                eprintln!("Wi-Fi scan incomplete. Using available access points only.");
+            let ready = Self::ready(objects.values());
+            if ready || attempt == 4 {
+                if !ready {
+                    eprintln!("Wi-Fi scan incomplete. Using available access points only.");
+                }
+                // NameHasOwner never starts iwd. It may serve another radio,
+                // so err on the side of warning about PSK-only reports.
+                let daemon = bus.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", Duration::from_secs(1));
+                let (iwd,) = daemon.method_call("org.freedesktop.DBus", "NameHasOwner", ("net.connman.iwd",))
+                    .unwrap_or((true,));
+                let mut cache = Self::default();
+                for ap in objects.values().filter_map(|obj| obj.get(AP)) {
+                    cache.observe(ap, iwd);
+                }
                 return Ok(cache);
             }
             std::thread::sleep(Duration::from_secs(1));
@@ -113,12 +118,19 @@ mod tests {
         let ready = radio(1);
         let pending = radio(-1);
         for radios in [[&ready, &pending], [&pending, &ready]] {
-            assert!(!Cache::snapshot(radios.into_iter().chain([&sae])).1);
+            assert!(!Cache::ready(radios.into_iter().chain([&sae])));
         }
-        assert!(!Cache::snapshot([&sae].into_iter()).1);
-        let (cache, done) = Cache::snapshot([&ready, &radio(2), &sae, &mixed].into_iter());
-        assert!(done);
-        assert_eq!(cache.mode(b"fixture\xff"), None);
+        assert!(!Cache::ready([&sae].into_iter()));
+        assert!(Cache::ready([&ready, &radio(2), &sae, &mixed].into_iter()));
+    }
+
+    #[test]
+    fn iwd_can_present_sae_only_as_psk() {
+        for (rsn, mode) in [(0x1cc, None), (0x4cc, Some(Mode::Sae)), (0x5cc, Some(Mode::Personal))] {
+            let mut cache = Cache::default();
+            cache.observe(&fixture(0, rsn), true);
+            assert_eq!(cache.mode(b"fixture\xff"), mode);
+        }
     }
 
     #[test]
@@ -133,7 +145,7 @@ mod tests {
             (0, 0, None),
         ] {
             let mut cache = Cache::default();
-            cache.observe(&fixture(wpa, rsn));
+            cache.observe(&fixture(wpa, rsn), false);
             assert_eq!(cache.mode(b"fixture\xff"), expected);
             assert_eq!(cache.mode(b"fixture\xfe"), None);
         }
@@ -145,9 +157,9 @@ mod tests {
         partial.remove("WpaFlags");
         for other in [fixture(0, PSK), partial] {
             let mut cache = Cache::default();
-            cache.observe(&fixture(0, SAE));
-            cache.observe(&other);
-            cache.observe(&fixture(0, SAE));
+            cache.observe(&fixture(0, SAE), false);
+            cache.observe(&other, false);
+            cache.observe(&fixture(0, SAE), false);
             assert_eq!(cache.mode(b"fixture\xff"), None);
         }
     }
