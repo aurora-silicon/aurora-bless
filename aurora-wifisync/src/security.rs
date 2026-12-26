@@ -47,6 +47,22 @@ impl Cache {
             .or_insert(mode);
     }
 
+    fn snapshot<'a>(objects: impl Iterator<Item = &'a HashMap<String, PropMap>>) -> (Self, bool) {
+        let mut cache = Self::default();
+        let mut found_radio = false;
+        let mut all_ready = true;
+        for obj in objects {
+            if let Some(ap) = obj.get(AP) {
+                cache.observe(ap);
+            }
+            if let Some(wifi) = obj.get(WIFI) {
+                found_radio = true;
+                all_ready &= prop_cast::<i64>(wifi, "LastScan").is_some_and(|v| *v >= 0);
+            }
+        }
+        (cache, found_radio && all_ready)
+    }
+
     pub fn read() -> Result<Self, dbus::Error> {
         let bus = Connection::new_system()?;
         let proxy = bus.with_proxy(
@@ -56,17 +72,14 @@ impl Cache {
         );
         // At startup NM may still be completing its first ordinary scan.
         for attempt in 0..=4 {
-            let mut cache = Self::default();
-            let mut ready = false;
-            for obj in proxy.get_managed_objects()?.values() {
-                if let Some(ap) = obj.get(AP) {
-                    cache.observe(ap);
-                }
-                if let Some(wifi) = obj.get(WIFI) {
-                    ready |= prop_cast::<i64>(wifi, "LastScan").is_some_and(|v| *v >= 0);
-                }
+            let objects = proxy.get_managed_objects()?;
+            let (cache, ready) = Self::snapshot(objects.values());
+            if ready {
+                return Ok(cache);
             }
-            if ready || attempt == 4 {
+            // An inactive adapter may never scan. Keep the APs we did see.
+            if attempt == 4 {
+                eprintln!("Wi-Fi scan incomplete. Using available access points only.");
                 return Ok(cache);
             }
             std::thread::sleep(Duration::from_secs(1));
@@ -86,6 +99,26 @@ mod tests {
         p.insert("WpaFlags".into(), Variant(Box::new(wpa)));
         p.insert("RsnFlags".into(), Variant(Box::new(rsn)));
         p
+    }
+
+    #[test]
+    fn wait_for_each_radio_before_using_a_partial_scan() {
+        let radio = |scan: i64| {
+            let mut props = PropMap::new();
+            props.insert("LastScan".into(), Variant(Box::new(scan)));
+            HashMap::from([(WIFI.into(), props)])
+        };
+        let sae = HashMap::from([(AP.into(), fixture(0, SAE))]);
+        let mixed = HashMap::from([(AP.into(), fixture(0, SAE | PSK))]);
+        let ready = radio(1);
+        let pending = radio(-1);
+        for radios in [[&ready, &pending], [&pending, &ready]] {
+            assert!(!Cache::snapshot(radios.into_iter().chain([&sae])).1);
+        }
+        assert!(!Cache::snapshot([&sae].into_iter()).1);
+        let (cache, done) = Cache::snapshot([&ready, &radio(2), &sae, &mixed].into_iter());
+        assert!(done);
+        assert_eq!(cache.mode(b"fixture\xff"), None);
     }
 
     #[test]

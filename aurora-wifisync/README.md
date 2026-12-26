@@ -56,7 +56,10 @@ a key NetworkManager cannot use, are skipped.
 
 The nonzero NVRAM word has no verified mapping here to WPA3-only.
 For system imports the tool matches the raw SSID against NetworkManager's
-cached access points and reads their WPA and RSN flags. It selects `sae`
+cached access points and reads their WPA and RSN flags. It waits up to
+four one-second intervals for all Wi-Fi devices to finish a first scan.
+If a device is still pending, sync warns and uses the latest available
+results. It selects `sae`
 when all matching entries advertise only SAE. A raw 256-bit key cannot
 supply the SAE password and is skipped in that case. WPA2 and transition
 networks use NetworkManager's `wpa-psk` personal mode.
