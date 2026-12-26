@@ -136,7 +136,11 @@ fn keyfile_escape_id(s: &str) -> String {
     out
 }
 
-pub fn render(net: &Network, priority: i32) -> String {
+fn render(net: &Network, priority: i32) -> String {
+    render_with_mode(net, priority, Mode::Personal)
+}
+
+fn render_with_mode(net: &Network, priority: i32, mode: Mode) -> String {
     let mut s = format!(
         "[connection]\nid={}\nuuid={}\ntype=wifi\nautoconnect-priority={priority}\n\n[wifi]\nmode=infrastructure\nssid={}\n\n",
         keyfile_escape_id(&net.ssid_lossy()),
@@ -144,7 +148,11 @@ pub fn render(net: &Network, priority: i32) -> String {
         ssid_value(&net.ssid)
     );
     if let Some(psk) = &net.psk {
-        s += &format!("[wifi-security]\nkey-mgmt=wpa-psk\npsk={}\n\n", psk_value(psk));
+        let method = match mode {
+            Mode::Personal => "wpa-psk",
+            Mode::Sae => "sae",
+        };
+        s += &format!("[wifi-security]\nkey-mgmt={method}\npsk={}\n\n", psk_value(psk));
     }
     s += "[ipv4]\nmethod=auto\n\n[ipv6]\nmethod=auto\n";
     s
@@ -311,12 +319,68 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     res
 }
 
-pub fn sync_network(dir: &Path, net: &Network, linux: &[Vec<u8>], priority: i32) -> io::Result<Outcome> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode {
+    Personal,
+    Sae,
+}
+
+// An exact match apart from the password identifies a previous import.
+// Linux edits to addresses, priority or security settings must survive.
+fn generated_priority(text: &str, net: &Network) -> Option<i32> {
+    fn template(text: &str) -> Option<(&str, &str)> {
+        let (head, rest) = text.split_once("\npsk=")?;
+        let (_, tail) = rest.split_once('\n')?;
+        Some((head, tail))
+    }
+    if !text.contains("[wifi-security]") {
+        let open = Network { ssid: net.ssid.clone(), psk: None };
+        return [PRIORITY, CURRENT_PRIORITY].into_iter().find(|&p| text == render(&open, p));
+    }
+    let old = template(text)?;
+    [PRIORITY, CURRENT_PRIORITY]
+        .into_iter()
+        .find(|&p| template(&render(net, p)) == Some(old))
+}
+
+#[cfg(test)]
+fn sync_network(dir: &Path, net: &Network, linux: &[Vec<u8>], priority: i32) -> io::Result<Outcome> {
+    sync_with_mode(dir, net, linux, priority, Mode::Personal)
+}
+
+pub fn sync_with_mode(
+    dir: &Path,
+    net: &Network,
+    linux: &[Vec<u8>],
+    priority: i32,
+    mode: Mode,
+) -> io::Result<Outcome> {
     if linux.iter().any(|s| s == &net.ssid) {
         return Ok(Outcome::KeptLinuxProfile);
     }
+    let raw = matches!(&net.psk, Some(Secret::Psk(_)))
+        || matches!(&net.psk, Some(Secret::Passphrase(p)) if p.len() == 64);
+    let sae = mode == Mode::Sae && net.psk.is_some();
     let path: PathBuf = dir.join(file_name(&net.ssid));
-    match fs::read_to_string(&path) {
+    if sae && raw {
+        return Err(io::Error::other("SAE requires a passphrase, skipping raw key"));
+    }
+    let previous = fs::read_to_string(&path);
+    if let Ok(old) = &previous {
+        if raw && old.lines().any(|l| l.trim() == "key-mgmt=sae") {
+            return Err(io::Error::other("cannot refresh SAE with a raw key"));
+        }
+        if sae {
+            if old.contains("[wifi-security]") && !old.lines().any(|l| l.starts_with("psk=")) {
+                return Ok(Outcome::Unchanged);
+            }
+            if let Some(original) = generated_priority(old, net) {
+                write_atomic(&path, &render_with_mode(net, original, mode))?;
+                return Ok(Outcome::Updated);
+            }
+        }
+    }
+    match previous {
         Ok(old) => {
             let new = refresh_key(&old, net, priority);
             if new == old {
@@ -326,7 +390,7 @@ pub fn sync_network(dir: &Path, net: &Network, linux: &[Vec<u8>], priority: i32)
             Ok(Outcome::Updated)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            write_atomic(&path, &render(net, priority))?;
+            write_atomic(&path, &render_with_mode(net, priority, mode))?;
             Ok(Outcome::Added)
         }
         Err(e) => Err(e),
@@ -385,6 +449,66 @@ mod tests {
 
     fn home() -> Network {
         Network { ssid: b"Home".to_vec(), psk: Some(Secret::Passphrase("correct horse".into())) }
+    }
+
+    #[test]
+    fn sae_only_import_and_upgrade() {
+        let s = Scratch::new("sae");
+        let net = home();
+        let path = s.0.join(file_name(&net.ssid));
+        for existing in [false, true] {
+            if existing {
+                fs::write(&path, render(&net, PRIORITY)).unwrap();
+            }
+            sync_with_mode(&s.0, &net, &[], PRIORITY, Mode::Sae).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains("\nkey-mgmt=sae\n"));
+            assert_eq!(sync_network(&s.0, &net, &[], PRIORITY).unwrap(), Outcome::Unchanged);
+        }
+    }
+
+    #[test]
+    fn sae_upgrade_preserves_import_priority_and_refreshes_password() {
+        let s = Scratch::new("sae-upgrade");
+        let path = s.0.join(file_name(&home().ssid));
+        for psk in [None, Some(Secret::Passphrase("synthetic-old".into()))] {
+            let old = Network { psk, ..home() };
+            fs::write(&path, render(&old, CURRENT_PRIORITY)).unwrap();
+            sync_with_mode(&s.0, &home(), &[], PRIORITY, Mode::Sae).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text == render_with_mode(&home(), CURRENT_PRIORITY, Mode::Sae));
+        }
+    }
+
+    #[test]
+    fn raw_keys_are_never_sae_passwords() {
+        let s = Scratch::new("raw-sae");
+        let path = s.0.join(file_name(&home().ssid));
+        for secret in [Secret::Psk([3; 32]), Secret::Passphrase("a".repeat(64))] {
+            let net = Network { psk: Some(secret), ..home() };
+            assert!(sync_with_mode(&s.0, &net, &[], PRIORITY, Mode::Sae).is_err());
+            assert!(!path.exists());
+            sync_with_mode(&s.0, &home(), &[], PRIORITY, Mode::Sae).unwrap();
+            assert!(sync_network(&s.0, &net, &[], PRIORITY).is_err());
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn sae_does_not_replace_linux_choices() {
+        let s = Scratch::new("linux-sae");
+        let net = home();
+        let path = s.0.join(file_name(&net.ssid));
+        let text = render(&net, PRIORITY);
+        for edited in [
+            text.replace("method=auto", "method=disabled"),
+            text.replace("psk=correct\\shorse", "psk-flags=1"),
+        ] {
+            fs::write(&path, &edited).unwrap();
+            let result = sync_with_mode(&s.0, &net, &[], PRIORITY, Mode::Sae).unwrap();
+            assert_eq!(result, Outcome::Unchanged);
+            assert!(fs::read_to_string(&path).unwrap() == edited);
+        }
     }
 
     #[test]

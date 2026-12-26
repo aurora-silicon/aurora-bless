@@ -6,6 +6,7 @@
 
 mod nm;
 mod parse;
+mod security;
 
 use std::{fs, os::unix::fs::DirBuilderExt, path::Path, process::ExitCode, time::Duration};
 
@@ -97,24 +98,37 @@ fn real_main() -> Result<(), String> {
                 .into_iter()
                 .map(|net| net.ssid)
                 .collect();
+            let cache = if dir == Path::new(NM_DIR) && nets.iter().any(|net| net.psk.is_some()) {
+                security::Cache::read().unwrap_or_default()
+            } else {
+                security::Cache::default()
+            };
             let mut changed = false;
+            let mut unknown = false;
             for net in &nets {
                 let priority = if last.contains(&net.ssid) { nm::CURRENT_PRIORITY } else { nm::PRIORITY };
-                match nm::sync_network(dir, net, &linux, priority) {
+                let mode = cache.mode(&net.ssid).unwrap_or_else(|| {
+                    unknown |= net.psk.is_some() && !linux.contains(&net.ssid);
+                    nm::Mode::Personal
+                });
+                match nm::sync_with_mode(dir, net, &linux, priority, mode) {
                     Ok(nm::Outcome::Added) => {
-                        println!("{}: added", net.ssid_lossy());
+                        println!("added a Wi-Fi profile");
                         changed = true;
                     }
                     Ok(nm::Outcome::Updated) => {
-                        println!("{}: new key from macOS", net.ssid_lossy());
+                        println!("updated a Wi-Fi profile");
                         changed = true;
                     }
                     Ok(nm::Outcome::KeptLinuxProfile) => {
-                        println!("{}: kept the profile made on Linux", net.ssid_lossy())
+                        println!("kept the profile made on Linux")
                     }
                     Ok(nm::Outcome::Unchanged) => {}
-                    Err(e) => eprintln!("{}: {e}", net.ssid_lossy()),
+                    Err(e) => eprintln!("Wi-Fi import: {e}"),
                 }
+            }
+            if unknown {
+                eprintln!("Wi-Fi security type unavailable or ambiguous for some imports. New secured profiles use NetworkManager's WPA2/WPA3 personal mode. Retry sync in range for SAE-only.");
             }
             // Only once: NetworkManager leaves its default priority 0 out of
             // the files it writes, so after this a file without a priority is
@@ -124,8 +138,8 @@ fn real_main() -> Result<(), String> {
                 Ok(true) => {}
                 Ok(false) => match nm::add_missing_priorities(dir, &last) {
                     Ok(names) => {
-                        for name in &names {
-                            println!("{name}: now autoconnects after the networks set up on Linux");
+                        if !names.is_empty() {
+                            println!("updated imported Wi-Fi priorities");
                         }
                         changed |= !names.is_empty();
                         if let Err(e) = fs::create_dir_all(state).and_then(|()| fs::write(&done, "")) {
@@ -145,7 +159,7 @@ fn real_main() -> Result<(), String> {
         }
         _ => {
             for net in &nets {
-                let sec = if net.psk.is_some() { "WPA-PSK" } else { "open" };
+                let sec = if net.psk.is_some() { "secured, mode unknown" } else { "open" };
                 println!("SSID {} ({sec})", net.ssid_lossy());
             }
             Ok(())

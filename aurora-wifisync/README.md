@@ -11,14 +11,14 @@ present, `current-network` takes precedence on matching SSIDs.
     aurora-wifisync sync   # needs root
 
 The udev rule starts `aurora-wifisync.service` when the NVRAM device appears.
-The unit runs before `NetworkManager.service`, so at boot NetworkManager
-finds the profiles when it starts; when it is already running, the sync asks
-it to reload.
+The unit runs after `NetworkManager.service` when both start together.
+It waits up to four one-second intervals for NetworkManager's first scan
+and asks it to reload changed profiles. It never requests a scan.
 
 ## What sync does
 
 - Each network gets `/etc/NetworkManager/system-connections/aurora-macos-<SSID
-  in hex>.nmconnection` (root, mode 0600), a WPA-PSK profile with the
+  in hex>.nmconnection` (root, mode 0600), a personal profile with the
   passphrase macOS stored, or an open profile.
 - Imported profiles autoconnect after every profile made on Linux:
   `autoconnect-priority=-10`, and -5 for the network macOS was last on
@@ -50,6 +50,20 @@ length at 0x9c. That is the layout current macOS writes (seen on M1 Pro, M4 Pro 
 MacBook Neo). A secured record with no
 passphrase but a 256-bit key at 0xa0 (where the upstream asahi-wifisync
 read it) gets that key instead. Records with an empty or oversized SSID, or
-a key NetworkManager cannot use, are skipped. Profiles use `wpa-psk`, which
-also joins WPA2/WPA3 transition networks; a WPA3-only network needs its
-profile switched to `sae` on Linux.
+a key NetworkManager cannot use, are skipped.
+
+## Choosing a personal security mode
+
+The nonzero NVRAM word has no verified mapping here to WPA3-only.
+For system imports the tool matches the raw SSID against NetworkManager's
+cached access points and reads their WPA and RSN flags. It selects `sae`
+when all matching entries advertise only SAE. A raw 256-bit key cannot
+supply the SAE password and is skipped in that case. WPA2 and transition
+networks use NetworkManager's `wpa-psk` personal mode.
+
+If the cache is unavailable, incomplete or inconsistent, or the network
+is out of range, sync warns and defaults new secured profiles to
+`wpa-psk`. An alternate output directory always uses this offline path.
+Retry sync in range to upgrade an unchanged generated profile. Existing
+SAE settings are kept when the cache changes. Linux-managed profiles
+take precedence.
