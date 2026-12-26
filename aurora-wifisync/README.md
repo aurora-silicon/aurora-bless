@@ -12,8 +12,8 @@ present, `current-network` takes precedence on matching SSIDs.
 
 The udev rule starts `aurora-wifisync.service` when the NVRAM device appears.
 The unit runs after `NetworkManager.service` when both start together.
-It waits up to four one-second intervals for NetworkManager's first scan
-and asks it to reload changed profiles. It never requests a scan.
+Unless iwd is running, it waits up to four seconds for the first scan
+before import. It asks NetworkManager to reload changed profiles and never requests a scan.
 
 ## What sync does
 
@@ -58,7 +58,9 @@ The nonzero NVRAM word has no verified mapping here to WPA3-only.
 For system imports the tool matches the raw SSID against NetworkManager's
 cached access points and reads their WPA and RSN flags. It waits up to
 four one-second intervals for all Wi-Fi devices to finish a first scan.
-If a device is still pending, sync warns and uses the latest available
+When iwd is running, sync uses the current cache immediately because
+autonomous scans may never update the NetworkManager scan timestamp.
+Otherwise, if a device is still pending, sync warns and uses the latest available
 results. It selects `sae`
 when all matching entries advertise only SAE. A raw 256-bit key cannot
 supply the SAE password and is skipped in that case. WPA2 and transition

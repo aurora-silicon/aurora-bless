@@ -49,7 +49,10 @@ impl Cache {
             .or_insert(mode);
     }
 
-    fn ready<'a>(objects: impl Iterator<Item = &'a HashMap<String, PropMap>>) -> bool {
+    fn ready<'a>(objects: impl Iterator<Item = &'a HashMap<String, PropMap>>, iwd: Option<bool>) -> bool {
+        if iwd == Some(true) {
+            return true;
+        }
         let mut found_radio = false;
         let mut all_ready = true;
         for obj in objects {
@@ -68,22 +71,23 @@ impl Cache {
             "/org/freedesktop",
             Duration::from_secs(1),
         );
+        // NameHasOwner never starts iwd. With autonomous scans its LastScan
+        // can stay negative indefinitely. Read the current cache once.
+        let daemon = bus.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", Duration::from_secs(1));
+        let owner: Result<(bool,), _> =
+            daemon.method_call("org.freedesktop.DBus", "NameHasOwner", ("net.connman.iwd",));
+        let iwd = owner.ok().map(|(active,)| active);
         // At startup NM may still be completing its first ordinary scan.
         for attempt in 0..=4 {
             let objects = proxy.get_managed_objects()?;
-            let ready = Self::ready(objects.values());
+            let ready = Self::ready(objects.values(), iwd);
             if ready || attempt == 4 {
                 if !ready {
                     eprintln!("Wi-Fi scan incomplete. Using available access points only.");
                 }
-                // NameHasOwner never starts iwd. It may serve another radio,
-                // so err on the side of warning about PSK-only reports.
-                let daemon = bus.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", Duration::from_secs(1));
-                let (iwd,) = daemon.method_call("org.freedesktop.DBus", "NameHasOwner", ("net.connman.iwd",))
-                    .unwrap_or((true,));
                 let mut cache = Self::default();
                 for ap in objects.values().filter_map(|obj| obj.get(AP)) {
-                    cache.observe(ap, iwd);
+                    cache.observe(ap, iwd.unwrap_or(true));
                 }
                 return Ok(cache);
             }
@@ -117,11 +121,13 @@ mod tests {
         let mixed = HashMap::from([(AP.into(), fixture(0, SAE | PSK))]);
         let ready = radio(1);
         let pending = radio(-1);
+        assert!(Cache::ready([&pending].into_iter(), Some(true)));
+        assert!(!Cache::ready([&pending].into_iter(), None));
         for radios in [[&ready, &pending], [&pending, &ready]] {
-            assert!(!Cache::ready(radios.into_iter().chain([&sae])));
+            assert!(!Cache::ready(radios.into_iter().chain([&sae]), Some(false)));
         }
-        assert!(!Cache::ready([&sae].into_iter()));
-        assert!(Cache::ready([&ready, &radio(2), &sae, &mixed].into_iter()));
+        assert!(!Cache::ready([&sae].into_iter(), None));
+        assert!(Cache::ready([&ready, &radio(2), &sae, &mixed].into_iter(), Some(false)));
     }
 
     #[test]
