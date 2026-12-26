@@ -13,6 +13,7 @@
 //! macOS happened to join once.
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
@@ -361,6 +362,74 @@ pub fn add_missing_priorities(dir: &Path, last: &[Vec<u8>]) -> io::Result<Vec<St
         }
     }
     Ok(changed)
+}
+
+/// Which key of each network was last imported from macOS: a line
+/// `<ssid in hex> <fingerprint>` per network. NVRAM keeps an old key until
+/// macOS runs again, so only this tells a new key in macOS from one that was
+/// corrected on Linux.
+#[derive(Default)]
+pub struct ImportedKeys {
+    entries: BTreeMap<String, String>,
+    changed: bool,
+}
+
+impl ImportedKeys {
+    pub fn load(path: &Path) -> io::Result<ImportedKeys> {
+        let text = match fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        let entries = text
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        Ok(ImportedKeys { entries, changed: false })
+    }
+
+    /// Writes the file (0600) if a sync changed anything.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if !self.changed {
+            return Ok(());
+        }
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let text: String = self.entries.iter().map(|(k, v)| format!("{k} {v}\n")).collect();
+        write_atomic(path, &text)
+    }
+}
+
+/// A fingerprint of the key macOS has for a network (FNV-1a), so that the
+/// key itself is not stored a second time.
+fn fingerprint(net: &Network) -> String {
+    let key = net.psk.as_ref().map_or("open".into(), |psk| format!("psk={}", psk_value(psk)));
+    let h = key.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    format!("{h:016x}")
+}
+
+/// [`sync_network`], but a profile whose key macOS has not changed since the
+/// last import is left alone: a different key in it was set on Linux.
+pub fn sync_new_key(
+    dir: &Path,
+    net: &Network,
+    linux: &[Vec<u8>],
+    priority: i32,
+    keys: &mut ImportedKeys,
+) -> io::Result<Outcome> {
+    let (ssid, key) = (hex(&net.ssid), fingerprint(net));
+    let known = keys.entries.get(&ssid) == Some(&key);
+    if known && !linux.contains(&net.ssid) && dir.join(file_name(&net.ssid)).try_exists()? {
+        return Ok(Outcome::Unchanged);
+    }
+    let outcome = sync_network(dir, net, linux, priority)?;
+    if outcome != Outcome::KeptLinuxProfile && !known {
+        keys.entries.insert(ssid, key);
+        keys.changed = true;
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]
