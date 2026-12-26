@@ -327,13 +327,13 @@ pub enum Mode {
 
 // An exact match apart from the password identifies a previous import.
 // Linux edits to addresses, priority or security settings must survive.
-fn generated_priority(text: &str, net: &Network) -> Option<i32> {
+fn generated_priority(text: &str, net: &Network, secured: bool) -> Option<i32> {
     fn template(text: &str) -> Option<(&str, &str)> {
         let (head, rest) = text.split_once("\npsk=")?;
         let (_, tail) = rest.split_once('\n')?;
         Some((head, tail))
     }
-    if !text.contains("[wifi-security]") {
+    if !secured {
         let open = Network { ssid: net.ssid.clone(), psk: None };
         return [PRIORITY, CURRENT_PRIORITY].into_iter().find(|&p| text == render(&open, p));
     }
@@ -366,16 +366,37 @@ pub fn sync_with_mode(
         return Err(io::Error::other("SAE requires a passphrase, skipping raw key"));
     }
     let previous = fs::read_to_string(&path);
-    if let Ok(old) = &previous {
-        if raw && old.lines().any(|l| l.trim() == "key-mgmt=sae") {
+    if let (Ok(old), Some(secret)) = (&previous, &net.psk) {
+        // Look only at the security group. The SSID itself can contain
+        // a group name, and a key in another group is unrelated.
+        let mut lines = old.lines().map(str::trim);
+        let group = lines.find(|l| matches!(*l, "[wifi-security]" | "[802-11-wireless-security]"));
+        if group == Some("[802-11-wireless-security]") {
+            // The importer never emits this long form. Leave it to Linux.
+            return Ok(Outcome::Unchanged);
+        }
+        let secured = group.is_some();
+        let mut fields = lines
+            .take_while(|l| !l.starts_with('['))
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.trim(), v.trim()));
+        let was_sae = fields.clone().any(|pair| pair == ("key-mgmt", "sae"));
+        if raw && was_sae {
             return Err(io::Error::other("cannot refresh SAE with a raw key"));
         }
+        if (sae || was_sae) && secured && !fields.any(|(k, _)| k == "psk") {
+            // The password may be managed by a Linux secret agent.
+            return Ok(Outcome::Unchanged);
+        }
         if sae {
-            if old.contains("[wifi-security]") && !old.lines().any(|l| l.starts_with("psk=")) {
-                return Ok(Outcome::Unchanged);
-            }
-            if let Some(original) = generated_priority(old, net) {
+            if let Some(original) = generated_priority(old, net, secured) {
                 write_atomic(&path, &render_with_mode(net, original, mode))?;
+                return Ok(Outcome::Updated);
+            }
+            if !secured {
+                // An edited open profile needs only a new security group.
+                let new = format!("{old}\n[wifi-security]\nkey-mgmt=sae\npsk={}\n", psk_value(secret));
+                write_atomic(&path, &new)?;
                 return Ok(Outcome::Updated);
             }
         }
@@ -477,6 +498,41 @@ mod tests {
             sync_with_mode(&s.0, &home(), &[], PRIORITY, Mode::Sae).unwrap();
             let text = fs::read_to_string(&path).unwrap();
             assert!(text == render_with_mode(&home(), CURRENT_PRIORITY, Mode::Sae));
+        }
+    }
+
+    #[test]
+    fn edited_open_profile_gains_sae_without_losing_linux_settings() {
+        let s = Scratch::new("open-edited");
+        for ssid in [b"fixture".as_slice(), b"[wifi-security]"] {
+            let net = Network { ssid: ssid.to_vec(), ..home() };
+            let open = Network { ssid: net.ssid.clone(), psk: None };
+            let path = s.0.join(file_name(ssid));
+            let edited = render(&open, PRIORITY).replace("method=auto", "method=disabled");
+            fs::write(&path, &edited).unwrap();
+            sync_with_mode(&s.0, &net, &[], PRIORITY, Mode::Sae).unwrap();
+            let new = fs::read_to_string(&path).unwrap();
+            assert!(new.contains("\nkey-mgmt=sae\n"));
+            assert!(new.contains("method=disabled"));
+            assert_eq!(sync_with_mode(&s.0, &net, &[], PRIORITY, Mode::Sae).unwrap(), Outcome::Unchanged);
+        }
+    }
+
+    #[test]
+    fn preserve_keyring_sae_when_cache_is_missing() {
+        let s = Scratch::new("sae-keyring");
+        let net = home();
+        let path = s.0.join(file_name(&net.ssid));
+        let edited = render_with_mode(&net, PRIORITY, Mode::Sae)
+            .replace("psk=correct\\shorse", "psk-flags=1");
+        for text in [
+            edited.clone(),
+            edited.replace("[wifi-security]", "[802-11-wireless-security]"),
+            format!("{edited}\n[user]\npsk=unrelated\n"),
+        ] {
+            fs::write(&path, &text).unwrap();
+            assert_eq!(sync_network(&s.0, &net, &[], PRIORITY).unwrap(), Outcome::Unchanged);
+            assert!(fs::read_to_string(&path).unwrap() == text);
         }
     }
 
