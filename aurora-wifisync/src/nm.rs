@@ -210,7 +210,10 @@ pub fn linux_ssids(dir: &Path) -> io::Result<Vec<Vec<u8>>> {
 /// Replaces the key of a file written earlier, keeping everything else.
 /// If the network became open (`net.psk == None`), drops any stale
 /// `[wifi-security]` section while preserving other Linux-side edits.
-fn refresh_key(text: &str, net: &Network, priority: i32) -> String {
+/// If it became secured, adds that section. A section without a `psk` is the
+/// user's: NetworkManager leaves the key out of the file when it is kept in
+/// the keyring or asked for every time.
+fn refresh_key(text: &str, net: &Network) -> String {
     let Some(psk) = &net.psk else {
         let mut group = "";
         let mut had_security = false;
@@ -237,15 +240,16 @@ fn refresh_key(text: &str, net: &Network, priority: i32) -> String {
         }
         return if out.is_empty() { String::new() } else { out.join("\n") + "\n" };
     };
-    let fresh = render(net, priority);
     let want = format!("psk={}", psk_value(psk));
     let mut group = "";
+    let mut had_security = false;
     let mut found = false;
     let mut out: Vec<String> = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             group = trimmed;
+            had_security |= group == "[wifi-security]";
         }
         if group == "[wifi-security]"
             && trimmed.split_once('=').is_some_and(|(k, _)| k.trim() == "psk")
@@ -256,9 +260,10 @@ fn refresh_key(text: &str, net: &Network, priority: i32) -> String {
             out.push(line.to_string());
         }
     }
-    if !found {
-        // Became a secured network: take the fresh file.
-        return fresh;
+    if !had_security {
+        out.extend(["", "[wifi-security]", "key-mgmt=wpa-psk", &want].map(str::to_string));
+    } else if !found {
+        return text.to_string();
     }
     out.join("\n") + "\n"
 }
@@ -318,7 +323,7 @@ pub fn sync_network(dir: &Path, net: &Network, linux: &[Vec<u8>], priority: i32)
     let path: PathBuf = dir.join(file_name(&net.ssid));
     match fs::read_to_string(&path) {
         Ok(old) => {
-            let new = refresh_key(&old, net, priority);
+            let new = refresh_key(&old, net);
             if new == old {
                 return Ok(Outcome::Unchanged);
             }
@@ -473,6 +478,37 @@ mod tests {
         assert!(!t.contains("psk="), "{t}");
         assert!(t.contains("autoconnect-priority=5\n"), "{t}");
         assert_eq!(sync_network(&s.0, &open, &[], PRIORITY).unwrap(), Outcome::Unchanged);
+    }
+
+    #[test]
+    fn a_password_moved_out_of_the_file_on_linux_stays_out() {
+        let s = Scratch::new("keyring");
+        let p = s.0.join(file_name(b"Home"));
+        // What NetworkManager writes for a password kept in the user's keyring
+        // (psk-flags=1) or asked for every time (2): the flags and no psk.
+        for flags in ["psk-flags=1\n", "psk-flags=2\n"] {
+            let edited = render(&home(), PRIORITY)
+                .replace("autoconnect-priority=-10\n", "autoconnect-priority=5\n")
+                .replace("key-mgmt=wpa-psk\npsk=correct\\shorse\n", &format!("key-mgmt=sae\n{flags}"))
+                .replace("[ipv4]\nmethod=auto\n", "[ipv4]\naddress1=192.0.2.7/24\nmethod=manual\n");
+            assert!(edited.contains("key-mgmt=sae\npsk-flags=") && edited.contains("192.0.2.7"), "{edited}");
+            fs::write(&p, &edited).unwrap();
+            assert_eq!(sync_network(&s.0, &home(), &[], PRIORITY).unwrap(), Outcome::Unchanged);
+            assert_eq!(fs::read_to_string(&p).unwrap(), edited);
+        }
+    }
+
+    #[test]
+    fn an_open_network_that_gets_a_password_keeps_linux_edits() {
+        let s = Scratch::new("to-secured");
+        let open = Network { ssid: b"Home".to_vec(), psk: None };
+        let p = s.0.join(file_name(b"Home"));
+        let edited = render(&open, PRIORITY).replace("autoconnect-priority=-10\n", "autoconnect=false\n");
+        fs::write(&p, &edited).unwrap();
+        assert_eq!(sync_network(&s.0, &home(), &[], PRIORITY).unwrap(), Outcome::Updated);
+        let t = fs::read_to_string(&p).unwrap();
+        assert_eq!(t, edited + "\n[wifi-security]\nkey-mgmt=wpa-psk\npsk=correct\\shorse\n");
+        assert_eq!(sync_network(&s.0, &home(), &[], PRIORITY).unwrap(), Outcome::Unchanged);
     }
 
     #[test]
