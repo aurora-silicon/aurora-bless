@@ -278,19 +278,13 @@ impl<'a> Partition<'a> {
 
                 let k_begin = offset + VAR_HEADER_SIZE;
                 let k_end = k_begin + v_header.name_size as usize;
-                if nvr[k_end - 1] != 0 {
-                    return Err(V3Error::ParseError);
-                }
                 let key = &nvr[k_begin..k_end - 1];
-                if key.contains(&0) {
-                    return Err(V3Error::ParseError);
-                }
 
                 let v_begin = k_end;
                 let v_end = v_begin + v_header.data_size as usize;
                 let value = &nvr[v_begin..v_end];
 
-                // A record whose value does not match its CRC stays in the list,
+                // A record with a bad name or a value that does not match its CRC stays in the list,
                 // so that it keeps its place when the bank is written again,
                 // but it does not count: see `Variable::live`. XNU skips only
                 // that record too. Turning down the whole bank would leave us
@@ -298,6 +292,7 @@ impl<'a> Partition<'a> {
                 let v = Variable {
                     header: v_header,
                     key: Cow::Borrowed(key),
+                    key_end: nvr[k_end - 1],
                     value: Cow::Borrowed(value),
                 };
 
@@ -474,6 +469,7 @@ impl<'a> crate::Partition<'a> for Partition<'a> {
                 crc: crc32fast::hash(&value),
             },
             key: Cow::Owned(key.into()),
+            key_end: 0,
             value,
         };
         self.values.push(var);
@@ -581,6 +577,8 @@ impl<'a> StoreHeader<'a> {
 pub struct Variable<'a> {
     pub header: VarHeader<'a>,
     pub key: Cow<'a, [u8]>,
+    /// The byte after `key`: NUL, unless the record is damaged.
+    key_end: u8,
     pub value: Cow<'a, [u8]>,
 }
 
@@ -591,9 +589,12 @@ impl<'a> Variable<'a> {
             .saturating_add(self.header.data_size as usize)
     }
 
-    /// The record is in use and its value is intact.
+    /// The record is in use, and its name and value are intact.
     fn live(&self) -> bool {
-        self.header.state == VAR_ADDED && crc32fast::hash(&self.value) == self.header.crc
+        self.header.state == VAR_ADDED
+            && self.key_end == 0
+            && !self.key.contains(&0)
+            && crc32fast::hash(&self.value) == self.header.crc
     }
 
     fn typ(&self) -> VarType {
@@ -606,7 +607,7 @@ impl<'a> Variable<'a> {
     fn serialize(&self, v: &mut Vec<u8>) {
         self.header.serialize(v);
         v.extend_from_slice(&self.key);
-        v.push(0);
+        v.push(self.key_end);
         v.extend_from_slice(&self.value);
     }
 }
@@ -1321,7 +1322,7 @@ mod tests {
 
     #[test]
     fn test_variable_name_requires_single_trailing_nul() {
-        // Missing trailing NUL in key name must be rejected rather than silently truncating.
+        // A name without its trailing NUL must not be read as a shorter one.
         let mut data = empty_nvram(1);
         let value = b"ok";
         let crc = crc32fast::hash(value);
@@ -1334,11 +1335,16 @@ mod tests {
         data[off + 32..off + 36].copy_from_slice(&crc.to_le_bytes());
         data[off + 36..off + 40].copy_from_slice(b"abcd"); // missing NUL
         data[off + 40..off + 42].copy_from_slice(value);
-        assert!(Nvram::parse(&data).is_err());
+        assert_eq!(common_value(&data, b"abc"), None);
+        assert_eq!(common_value(&data, b"abcd"), None);
+        // The record keeps its name when the bank is written again.
+        let again = Nvram::parse(&data).unwrap().serialize().unwrap();
+        assert_eq!(again[off + 36..off + 40], *b"abcd");
 
-        // Embedded interior NUL must also be rejected.
+        // A NUL inside the name makes the record bad too.
         data[off + 36..off + 40].copy_from_slice(b"a\0c\0");
-        assert!(Nvram::parse(&data).is_err());
+        assert_eq!(common_value(&data, b"a"), None);
+        assert_eq!(common_value(&data, b"a\0c"), None);
     }
 
     #[test]
@@ -1655,6 +1661,58 @@ mod tests {
         assert_eq!(nv.active_part().header.generation, 7);
         let keys: Vec<_> = nv.active_part().values.iter().map(|v| v.key.to_vec()).collect();
         assert_eq!(keys, [b"boot-volume".to_vec(), b"big".to_vec()]);
+        Ok(())
+    }
+
+    /// A writer that puts a record down in one go, as others do, can lose power after any byte.
+    #[test]
+    fn an_append_cut_anywhere_keeps_the_newest_bank() -> crate::Result<()> {
+        let old = make_v3_bank(5, b"boot-volume", b"old");
+        let new = make_v3_bank(6, b"boot-volume", b"new");
+        let end = STORE_HEADER_SIZE + VAR_HEADER_SIZE + b"boot-volume\0new".len();
+        let nits = b"0x01a90000";
+        let mut record = Vec::new();
+        VarHeader {
+            state: VAR_ADDED,
+            attrs: 0,
+            name_size: b"backlight-nits\0".len() as u32,
+            data_size: nits.len() as u32,
+            guid: APPLE_SYSTEM_VARIABLE_GUID,
+            crc: crc32fast::hash(nits),
+        }
+        .serialize(&mut record);
+        record.extend_from_slice(b"backlight-nits\0");
+        record.extend_from_slice(nits);
+        assert_eq!(record.len(), 61);
+
+        for cut in 0..=record.len() {
+            let mut data = [old.clone(), new.clone()].concat();
+            let at = PARTITION_SIZE + end;
+            data[at..at + cut].copy_from_slice(&record[..cut]);
+            let whole = (cut == record.len()).then(|| nits.to_vec());
+
+            let mut nv = Nvram::parse(&data)?;
+            assert_eq!(nv.active, 1, "cut after {cut}");
+            assert_eq!(value(&mut nv, b"backlight-nits"), whole, "cut after {cut}");
+            let fast = crate::read_active_image(&mut std::io::Cursor::new(data.clone())).unwrap();
+            assert_eq!(value(&mut Nvram::parse(&fast)?, b"boot-volume").unwrap(), b"new");
+
+            // The next write loses nothing, in this bank or in the next one.
+            crate::Nvram::active_part_mut(&mut nv).insert_variable(
+                b"other",
+                Cow::Borrowed(b"1"),
+                VarType::System,
+            );
+            let mut nvr = TestNvram::new(data.clone());
+            nv.apply(&mut nvr)?;
+            let mut nv = Nvram::parse(&nvr.data)?;
+            assert_eq!(value(&mut nv, b"boot-volume").unwrap(), b"new", "cut after {cut}");
+            assert_eq!(value(&mut nv, b"other").unwrap(), b"1", "cut after {cut}");
+            assert_eq!(value(&mut nv, b"backlight-nits"), whole, "cut after {cut}");
+            if nv.active == 1 {
+                assert_eq!(nvr.data[at..at + cut], record[..cut], "cut after {cut}");
+            }
+        }
         Ok(())
     }
 }
