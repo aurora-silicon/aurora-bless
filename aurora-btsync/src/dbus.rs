@@ -19,6 +19,7 @@ use dbus::{
     Message, Path,
 };
 
+use crate::adapter::parse_mac;
 use crate::parse::Mac;
 use crate::sync::{format_mac, Bluez};
 
@@ -101,6 +102,42 @@ impl SystemBus {
 
     fn adapter_path(&self, adapter: &Mac) -> Result<Option<Path<'static>>, String> {
         Ok(self.adapter(adapter)?.map(|(path, _)| path))
+    }
+
+    /// Returns the addresses of all Bluetooth adapters currently exposed by
+    /// BlueZ on the system bus. Returns an empty list without activating
+    /// `bluetooth.service` when `org.bluez` has no bus owner.
+    pub fn adapters(&self) -> Result<Vec<Mac>, String> {
+        let con = self.con()?;
+        let dbus = con.with_proxy(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            Duration::from_secs(5),
+        );
+        let (has_owner,): (bool,) = dbus
+            .method_call("org.freedesktop.DBus", "NameHasOwner", ("org.bluez",))
+            .map_err(|e| e.to_string())?;
+        if !has_owner {
+            return Ok(Vec::new());
+        }
+        let bluez = con.with_proxy("org.bluez", "/", Duration::from_secs(5));
+        let objects = bluez.get_managed_objects().map_err(|e| e.to_string())?;
+        let mut macs = Vec::new();
+        for (_, ifaces) in objects {
+            let Some(props): Option<&PropMap> = ifaces.get("org.bluez.Adapter1") else {
+                continue;
+            };
+            let Some(addr): Option<&String> = prop_cast(props, "Address") else {
+                continue;
+            };
+            if let Some(mac) = parse_mac(addr) {
+                if !macs.contains(&mac) {
+                    macs.push(mac);
+                }
+            }
+        }
+        macs.sort_unstable();
+        Ok(macs)
     }
 }
 
