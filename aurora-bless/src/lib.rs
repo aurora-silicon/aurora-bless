@@ -4,7 +4,6 @@ use apple_nvram::{mtd, nvram_parse, window::WriteWindow, VarType};
 use gpt::{disk::LogicalBlockSize, GptConfig};
 use std::{
     borrow::Cow,
-    collections::HashMap,
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
     ops::Deref,
@@ -333,11 +332,14 @@ fn trim_zeroes(s: &[u8]) -> &[u8] {
     s
 }
 
-fn scan_volume<T: Read + Seek>(disk: &mut T) -> io::Result<HashMap<Uuid, Vec<Volume>>> {
+/// The volume groups of a container with their volumes, in the order of its
+/// volume list: users pick a group by its number, so that must not change
+/// from one call to the next.
+fn scan_volume<T: Read + Seek>(disk: &mut T) -> io::Result<Vec<(Uuid, Vec<Volume>)>> {
     let mut sb = NxSuperblock::new();
     disk.read_exact(sb.get_buf())?;
     if sb.magic() != NxSuperblock::MAGIC {
-        return Ok(HashMap::new());
+        return Ok(Vec::new());
     }
     let block_size_u32 = validate_block_size(sb.block_size())?;
     let block_size = block_size_u32 as u64;
@@ -376,7 +378,7 @@ fn scan_volume<T: Read + Seek>(disk: &mut T) -> io::Result<HashMap<Uuid, Vec<Vol
     let omap = OmapPhys(&omap_bytes);
     let mut node_bytes = vec![0; block_size_u32 as usize];
     pread(disk, block_offset(omap.tree_oid(), block_size)?, &mut node_bytes)?;
-    let mut vgs_found = HashMap::<Uuid, Vec<Volume>>::new();
+    let mut vgs_found = Vec::<(Uuid, Vec<Volume>)>::new();
     let mut asb_bytes = vec![0; block_size_u32 as usize];
     for i in 0..NxSuperblock::MAX_FILE_SYSTEMS {
         let fs_id = sb.fs_oid(i);
@@ -392,13 +394,15 @@ fn scan_volume<T: Read + Seek>(disk: &mut T) -> io::Result<HashMap<Uuid, Vec<Vol
             continue;
         }
         if let Ok(name) = std::str::from_utf8(trim_zeroes(asb.volname())) {
-            vgs_found
-                .entry(asb.volume_group_id())
-                .or_default()
-                .push(Volume {
-                    name: name.to_owned(),
-                    is_system: asb.role() == VOL_ROLE_SYSTEM,
-                });
+            let volume = Volume {
+                name: name.to_owned(),
+                is_system: asb.role() == VOL_ROLE_SYSTEM,
+            };
+            let vg_uuid = asb.volume_group_id();
+            match vgs_found.iter_mut().find(|(uuid, _)| *uuid == vg_uuid) {
+                Some((_, volumes)) => volumes.push(volume),
+                None => vgs_found.push((vg_uuid, vec![volume])),
+            }
         }
     }
     Ok(vgs_found)
@@ -785,7 +789,9 @@ mod tests {
 
         let mut cursor = io::Cursor::new(img);
         let vgs = scan_volume(&mut cursor).expect("valid APFS image should scan cleanly");
-        let vols = vgs.get(&vg_uuid).expect("expected volume group");
+        assert_eq!(vgs.len(), 1);
+        assert_eq!(vgs[0].0, vg_uuid);
+        let vols = &vgs[0].1;
         assert_eq!(vols.len(), 1);
         assert_eq!(vols[0].name, "Macintosh HD");
         assert!(vols[0].is_system);
@@ -922,8 +928,34 @@ mod tests {
 
         let vgs = scan_volume(&mut io::Cursor::new(img)).expect("3-level OMAP should scan cleanly");
         assert_eq!(vgs.len(), 2, "expected both volume groups, got {vgs:?}");
-        assert_eq!(vgs[&vg_a][0].name, "Macintosh HD");
-        assert_eq!(vgs[&vg_b][0].name, "Second OS");
+        assert_eq!((vgs[0].0, vgs[0].1[0].name.as_str()), (vg_a, "Macintosh HD"));
+        assert_eq!((vgs[1].0, vgs[1].1[0].name.as_str()), (vg_b, "Second OS"));
+    }
+
+    #[test]
+    fn scan_volume_keeps_the_order_of_the_container() {
+        // The numbers in --list-volumes and --set-boot are positions in this list.
+        let mut img = vec![0u8; 12 * 4096];
+        let mut nx = make_nx_block(4096, 1, 0, 0, 1, 0x400);
+        let mut entries = Vec::new();
+        for i in 0..9u64 {
+            write_u64(&mut nx, 184 + 8 * i as usize, 0x400 + i);
+            entries.push((0x400 + i, 3 + i));
+            // Volumes 0 and 8 are one group.
+            let sb = make_apfs_sb_block(&format!("OS {i}"), Uuid::from_u128(100 - i as u128 % 8), VOL_ROLE_SYSTEM);
+            let at = (3 + i as usize) * 4096;
+            img[at..at + 4096].copy_from_slice(&sb);
+        }
+        img[0..4096].copy_from_slice(&nx);
+        img[4096..8192].copy_from_slice(&make_omap_block(2));
+        img[2 * 4096..3 * 4096].copy_from_slice(&make_omap_leaf_node(&entries));
+
+        let vgs = scan_volume(&mut io::Cursor::new(img)).expect("valid APFS image should scan cleanly");
+        let names: Vec<String> = vgs
+            .iter()
+            .map(|(_, vols)| vols.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join("+"))
+            .collect();
+        assert_eq!(names, ["OS 0+OS 8", "OS 1", "OS 2", "OS 3", "OS 4", "OS 5", "OS 6", "OS 7"]);
     }
 
     #[test]
@@ -954,7 +986,7 @@ mod tests {
 
         let vgs = scan_volume(&mut io::Cursor::new(img)).expect("leaf XID scan should succeed");
         assert_eq!(vgs.len(), 1, "deleted volume must not be resurrected: {vgs:?}");
-        assert_eq!(vgs[&vg_live][0].name, "Current");
+        assert_eq!((vgs[0].0, vgs[0].1[0].name.as_str()), (vg_live, "Current"));
     }
 
     #[test]
