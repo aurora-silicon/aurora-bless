@@ -135,3 +135,30 @@ fn a_record_that_cannot_be_read_leaves_the_profiles_alone() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("state/priorities-added: "), "{err}");
 }
+
+#[test]
+fn offline_security_fallback_warns_without_logging_network_details() {
+    use apple_nvram::{nvram_parse, VarType};
+
+    let s = Scratch::new("offline");
+    let data = empty_v3_image();
+    let mut nv = nvram_parse(&data).unwrap();
+    let mut rec = vec![0u8; 0xc0];
+    rec[8..12].copy_from_slice(&0x50004u32.to_le_bytes());
+    rec[12] = 7;
+    rec[16..23].copy_from_slice(b"fixture");
+    rec[0x58..0x61].copy_from_slice(b"synthetic");
+    rec[0x9c] = 9;
+    nv.active_part_mut().insert_variable(b"current-network", rec.into(), VarType::System);
+    fs::write(s.0.join("nvram.bin"), nv.serialize().unwrap()).unwrap();
+
+    let out = s.sync();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("security type unavailable"));
+    for log in [&out.stdout, &out.stderr] {
+        let text = String::from_utf8_lossy(log);
+        assert!(!text.contains("fixture") && !text.contains("synthetic"));
+    }
+    let file = s.0.join("connections/aurora-macos-66697874757265.nmconnection");
+    assert!(fs::read_to_string(file).unwrap().contains("\nkey-mgmt=wpa-psk\n"));
+}
