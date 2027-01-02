@@ -117,6 +117,11 @@ pub trait Partition<'a>: Display {
     fn get_variable(&self, key: &[u8], typ: VarType) -> Option<&dyn Variable<'a>>;
     fn insert_variable(&mut self, key: &[u8], value: Cow<'a, [u8]>, typ: VarType);
     fn remove_variable(&mut self, key: &[u8], typ: VarType);
+    /// Variables that are in use but whose value does not match its checksum.
+    /// They count as not set. Formats without such a checksum have none.
+    fn damaged(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 pub trait Variable<'a>: Display {
