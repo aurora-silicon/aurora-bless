@@ -66,6 +66,20 @@ const HID_SERVICES: &str = "00001124-0000-1000-8000-00805f9b34fb;";
 /// The HID service class UUID, as BlueZ lists it in `Services`.
 const HID_UUID: &str = "00001124-0000-1000-8000-00805f9b34fb";
 
+/// Audio and telephony BR/EDR service UUIDs (HSP, A2DP Source/Sink, HSP-AG,
+/// HFP, HFP-AG). Phones (e.g. Android's BluetoothHidDevice profile) and
+/// headsets/earbuds can advertise HID (0x1124) alongside these profiles, so
+/// devices exposing any of them are never auto-connected as desktop input
+/// peripherals.
+const NON_INPUT_UUIDS: [&str; 6] = [
+    "00001108-0000-1000-8000-00805f9b34fb", // Headset (HSP)
+    "0000110a-0000-1000-8000-00805f9b34fb", // Audio Source (A2DP)
+    "0000110b-0000-1000-8000-00805f9b34fb", // Audio Sink (A2DP)
+    "00001112-0000-1000-8000-00805f9b34fb", // Headset Audio Gateway (HSP-AG)
+    "0000111e-0000-1000-8000-00805f9b34fb", // Hands-Free (HFP)
+    "0000111f-0000-1000-8000-00805f9b34fb", // Hands-Free Audio Gateway (HFP-AG)
+];
+
 /// Major device class "Peripheral" (keyboards, pointing devices, game
 /// controllers), bits 8-12 of the class of device.
 const MAJOR_CLASS_PERIPHERAL: u16 = 0x05;
@@ -509,23 +523,63 @@ pub fn resolve(config: &Path, bt: &BtInfo, bluez: &dyn Bluez) -> Result<(), Stri
     }
 }
 
-/// The BR/EDR devices from NVRAM that bluetoothd knows as input devices:
-/// their `info` lists the HID service and bluetoothd has their SDP records.
-/// Connecting one of these is safe; a device without its records is left to
-/// `resolve` (see `sync`).
+/// Parses a non-zero Bluetooth Class of Device from BlueZ's `[General] Class=`.
+fn parse_class(kf: &KeyFile) -> Option<u32> {
+    let raw = kf.get("General", "Class")?.trim();
+    let hex = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    u32::from_str_radix(hex, 16).ok().filter(|&c| c != 0)
+}
+
+/// Whether a Bluetooth Class of Device describes a desktop input peripheral
+/// (keyboard, pointing device, combo, digitizer, or uncategorized peripheral).
+/// Rejects phones (major 0x02), audio/video devices (major 0x04), computers
+/// (major 0x01), and non-desktop peripherals such as gamepads (0x0508) or
+/// remote controls (0x050c).
+fn is_input_peripheral_class(cod: u32) -> bool {
+    let major = (cod >> 8) & 0x1f;
+    if major != MAJOR_CLASS_PERIPHERAL as u32 {
+        return false;
+    }
+    let minor = cod & 0xfc;
+    // Bits 7..6: 0x40 = keyboard, 0x80 = pointing device, 0xc0 = combo.
+    // Also accept 0x00 (uncategorized peripheral) and 0x14 (digitizer).
+    (minor & 0xc0) != 0 || minor == 0x00 || minor == 0x14
+}
+
+/// The BR/EDR devices from NVRAM that bluetoothd knows as desktop input
+/// devices: their Class of Device is a Peripheral keyboard/pointing device,
+/// their `info` lists the HID service without audio/telephony profiles, and
+/// bluetoothd has their SDP records. Connecting one of these is safe; a device
+/// without its records is left to `resolve` (see `sync`).
 pub fn hid_ready(config: &Path, bt: &BtInfo) -> Vec<Mac> {
     let adapter_dir = config.join(format_mac(&bt.adapter));
     bt.devices
         .iter()
-        .map(|d| d.mac)
-        .filter(|mac| {
-            let info = adapter_dir.join(format_mac(mac)).join("info");
+        .filter(|d| {
+            let info = adapter_dir.join(format_mac(&d.mac)).join("info");
             fs::read_to_string(info).is_ok_and(|t| {
-                KeyFile::parse(&t)
-                    .get("General", "Services")
-                    .is_some_and(|s| s.split(';').any(|u| u.eq_ignore_ascii_case(HID_UUID)))
+                let kf = KeyFile::parse(&t);
+                let cod = parse_class(&kf).unwrap_or(d.class as u32);
+                if !is_input_peripheral_class(cod) {
+                    return false;
+                }
+                kf.get("General", "Services").is_some_and(|s| {
+                    let mut has_hid = false;
+                    for u in s.split(';') {
+                        if u.eq_ignore_ascii_case(HID_UUID) {
+                            has_hid = true;
+                        } else if NON_INPUT_UUIDS.iter().any(|n| u.eq_ignore_ascii_case(n)) {
+                            return false;
+                        }
+                    }
+                    has_hid
+                })
             })
         })
+        .map(|d| d.mac)
         .filter(|mac| has_records(&adapter_dir, mac))
         .collect()
 }
@@ -537,15 +591,30 @@ pub fn hid_ready(config: &Path, bt: &BtInfo) -> Vec<Mac> {
 /// (`Connection reset by peer (104)`).
 const CONNECT_PAUSES: [u64; 7] = [2, 2, 4, 8, 15, 15, 15];
 
+/// Maximum number of BR/EDR page timeouts per device before giving up for
+/// this boot/resume. Each `br-connection-page-timeout` holds the 2.4 GHz
+/// radio in continuous BR/EDR paging for ~5.12 s, which starves concurrent
+/// BLE peripherals (such as a BLE mouse). Two full page windows (~10 s of
+/// active paging) let an awake input device answer while stopping quickly
+/// when a device is off or out of range; transient local errors (such as
+/// `br-connection-create-socket`) still retry across all `CONNECT_PAUSES`
+/// rounds.
+const MAX_PAGE_TIMEOUTS: usize = 2;
+
+fn is_page_timeout(err: &str) -> bool {
+    err.contains("br-connection-page-timeout") || err.contains("Host is down")
+}
+
 /// Connects the keyboards, mice and trackpads paired in macOS, as macOS does
 /// when it starts, so they work at the login screen without a key press
 /// first. BlueZ does not do this itself: it only reconnects a HID device
 /// after it loses the link, and only one whose records allow it.
 ///
 /// Each device that is not connected yet is asked to connect, in rounds
-/// for about a minute, until it is connected (by us or by itself). A device
-/// that is off, asleep or with another host does not answer the page; that
-/// is not an error, it connects by itself when it wakes.
+/// until it is connected (by us or by itself). A device that does not answer
+/// two BR/EDR page attempts (`br-connection-page-timeout`) is left to connect
+/// by itself when it wakes so off/away devices do not starve concurrent BLE
+/// links; transient local errors retry across the full backoff schedule.
 pub fn connect(config: &Path, bt: &BtInfo, bluez: &dyn Bluez) -> Result<(), String> {
     let mut pending = hid_ready(config, bt);
     if pending.is_empty() {
@@ -557,29 +626,55 @@ pub fn connect(config: &Path, bt: &BtInfo, bluez: &dyn Bluez) -> Result<(), Stri
         println!("every input device paired in macOS is connected");
         return Ok(());
     }
+    let mut page_timeouts: BTreeMap<Mac, usize> = BTreeMap::new();
+    let mut gave_up: Vec<Mac> = Vec::new();
     for pause in CONNECT_PAUSES {
         if pause > 0 {
             bluez.pause(Duration::from_secs(pause));
         }
         pending.retain(|mac| !bluez.connected(&bt.adapter, mac));
         if pending.is_empty() {
-            println!("every input device paired in macOS is connected");
-            return Ok(());
+            break;
         }
+        let mut drop_now: Vec<Mac> = Vec::new();
         for mac in &pending {
             match bluez.connect(&bt.adapter, mac) {
                 Ok(()) => println!("{}: connected", format_mac(mac)),
-                Err(e) => println!("{}: no answer yet ({e})", format_mac(mac)),
+                Err(e) => {
+                    println!("{}: no answer yet ({e})", format_mac(mac));
+                    if is_page_timeout(&e) {
+                        let count = page_timeouts.entry(*mac).or_insert(0);
+                        *count += 1;
+                        if *count >= MAX_PAGE_TIMEOUTS {
+                            drop_now.push(*mac);
+                        }
+                    }
+                }
             }
         }
-        pending.retain(|mac| !bluez.connected(&bt.adapter, mac));
+        for mac in &drop_now {
+            if !bluez.connected(&bt.adapter, mac) {
+                println!(
+                    "{}: did not answer; it connects when it wakes",
+                    format_mac(mac)
+                );
+                gave_up.push(*mac);
+            }
+        }
+        pending.retain(|mac| !bluez.connected(&bt.adapter, mac) && !drop_now.contains(mac));
         if pending.is_empty() {
-            println!("every input device paired in macOS is connected");
-            return Ok(());
+            break;
         }
     }
     for mac in &pending {
-        println!("{}: did not answer; it connects when it wakes", format_mac(mac));
+        println!(
+            "{}: did not answer; it connects when it wakes",
+            format_mac(mac)
+        );
+        gave_up.push(*mac);
+    }
+    if gave_up.is_empty() {
+        println!("every input device paired in macOS is connected");
     }
     Ok(())
 }
@@ -619,6 +714,9 @@ mod tests {
     struct FakeBluez {
         running: bool,
         fail_connect: Vec<Mac>,
+        /// Optional queued per-device connect errors (popped in order; once
+        /// empty, `connect` succeeds unless also in `fail_connect`).
+        fail_errors: RefCell<BTreeMap<Mac, Vec<String>>>,
         log: RefCell<Vec<String>>,
         /// Where a successful connect stores the device's SDP records, as
         /// bluetoothd does (the adapter's storage directory).
@@ -643,6 +741,14 @@ mod tests {
         }
         fn connect(&self, _: &Mac, dev: &Mac) -> Result<(), String> {
             self.log.borrow_mut().push(format!("connect {}", format_mac(dev)));
+            if let Some(err) = self
+                .fail_errors
+                .borrow_mut()
+                .get_mut(dev)
+                .and_then(|q| (!q.is_empty()).then(|| q.remove(0)))
+            {
+                return Err(err);
+            }
             let once = {
                 let mut f = self.fail_once.borrow_mut();
                 let hit = f.contains(dev);
@@ -1222,8 +1328,9 @@ Services=00001800-0000-1000-8000-00805f9b34fb;00001812-0000-1000-8000-00805f9b34
         ]);
     }
 
-    /// A device that stays off is paged for about a minute, then left to
-    /// connect by itself; that is no failure.
+    /// An off device returning `br-connection-page-timeout` stops being paged
+    /// after two full page windows (~10 s of active paging) so it does not
+    /// starve concurrent BLE peripherals (such as a BLE mouse) for ~100 s.
     #[test]
     fn connect_gives_up_on_a_device_that_stays_off() {
         let s = Scratch::new("connectoff");
@@ -1237,12 +1344,256 @@ Services=00001800-0000-1000-8000-00805f9b34fb;00001812-0000-1000-8000-00805f9b34
         };
         connect(&s.0, &bt, &bluez).unwrap();
         let log = bluez.log.borrow();
+        assert_eq!(log.iter().filter(|l| l.starts_with("connect ")).count(), 2);
+        let paused: u64 = log
+            .iter()
+            .filter_map(|l| l.strip_prefix("pause ")?.parse::<u64>().ok())
+            .sum();
+        assert_eq!(paused, 4);
+    }
+
+    /// Transient local errors (like `br-connection-create-socket`) do not
+    /// count against the page-timeout cap and still retry across all rounds.
+    #[test]
+    fn connect_retries_transient_errors_across_full_schedule() {
+        let s = Scratch::new("connecttransient");
+        let kb = bt_keyboard().mac;
+        let (bt, ble) = nvram(&[bt_keyboard()], &[]);
+        run(&s, &bt, &ble, &FakeBluez::default());
+        store_records(&s, &kb);
+        let bluez = FakeBluez {
+            fail_errors: RefCell::new(BTreeMap::from([(
+                kb,
+                vec!["org.bluez.Error.Failed: br-connection-create-socket".into(); 7],
+            )])),
+            ..Default::default()
+        };
+        connect(&s.0, &bt, &bluez).unwrap();
+        let log = bluez.log.borrow();
         assert_eq!(log.iter().filter(|l| l.starts_with("connect ")).count(), 7);
         let paused: u64 = log
             .iter()
             .filter_map(|l| l.strip_prefix("pause ")?.parse::<u64>().ok())
             .sum();
         assert_eq!(paused, 61);
+    }
+
+    /// A sleeping input device that misses the first page window still
+    /// connects on the second page attempt.
+    #[test]
+    fn connect_succeeds_after_single_page_timeout() {
+        let s = Scratch::new("connectsecondpage");
+        let kb = bt_keyboard().mac;
+        let (bt, ble) = nvram(&[bt_keyboard()], &[]);
+        run(&s, &bt, &ble, &FakeBluez::default());
+        store_records(&s, &kb);
+        let bluez = FakeBluez {
+            fail_once: RefCell::new(vec![kb]),
+            ..Default::default()
+        };
+        connect(&s.0, &bt, &bluez).unwrap();
+        assert!(bluez.connected(&ADAPTER, &kb));
+        assert_eq!(
+            *bluez.log.borrow(),
+            vec![
+                "wait adapter".to_string(),
+                "pause 2".to_string(),
+                format!("connect {}", format_mac(&kb)),
+                "pause 2".to_string(),
+                format!("connect {}", format_mac(&kb)),
+            ]
+        );
+    }
+
+    /// Dropping an off device after two page timeouts does not prevent another
+    /// device hitting transient errors from connecting on a later round.
+    #[test]
+    fn connect_drops_timed_out_device_while_continuing_for_other_device() {
+        let s = Scratch::new("connectmixed");
+        let (kb, ms) = (bt_keyboard().mac, bt_mouse().mac);
+        let (bt, ble) = nvram(&[bt_keyboard(), bt_mouse()], &[]);
+        run(&s, &bt, &ble, &FakeBluez::default());
+        store_records(&s, &kb);
+        store_records(&s, &ms);
+        let bluez = FakeBluez {
+            fail_connect: vec![ms],
+            fail_errors: RefCell::new(BTreeMap::from([(
+                kb,
+                vec![
+                    "org.bluez.Error.Failed: br-connection-create-socket".into(),
+                    "org.bluez.Error.Failed: br-connection-create-socket".into(),
+                ],
+            )])),
+            ..Default::default()
+        };
+        connect(&s.0, &bt, &bluez).unwrap();
+        assert!(bluez.connected(&ADAPTER, &kb));
+        assert!(!bluez.connected(&ADAPTER, &ms));
+        let log = bluez.log.borrow();
+        let ms_connects = log
+            .iter()
+            .filter(|l| **l == format!("connect {}", format_mac(&ms)))
+            .count();
+        let kb_connects = log
+            .iter()
+            .filter(|l| **l == format!("connect {}", format_mac(&kb)))
+            .count();
+        assert_eq!(ms_connects, 2, "off mouse paged more than twice: {log:?}");
+        assert_eq!(kb_connects, 3, "keyboard did not retry to round 3: {log:?}");
+    }
+
+    /// Reproduces aurora-silicon/linux#8806: phones (e.g. Android exposing
+    /// BluetoothHidDevice + HFP AG), headsets/earbuds with HID media buttons,
+    /// and gamepads must not be treated as auto-connectable desktop input
+    /// devices even when BlueZ cached their SDP records with HID (0x1124).
+    /// Real keyboards, mice, and trackpads still pass.
+    #[test]
+    fn hid_ready_skips_non_input_devices_that_advertise_hid() {
+        let s = Scratch::new("noninputhid");
+        // Phone (Major 0x02) exposing HID (0x1124) + HFP-AG (0x111f) + A2DP Source (0x110a).
+        let phone = BtDevice {
+            class: 0x020c,
+            ..bt_device(
+                [0x02, 0x11, 0x22, 0x33, 0x44, 0x01],
+                "Test Phone",
+                key(0x11),
+            )
+        };
+        // Headset (Major 0x04) exposing HID (0x1124) + HFP (0x111e) + A2DP Sink (0x110b).
+        let headset = BtDevice {
+            class: 0x0404,
+            ..bt_device(
+                [0x02, 0x11, 0x22, 0x33, 0x44, 0x02],
+                "Test Headset",
+                key(0x22),
+            )
+        };
+        // Audio/telephony device with a spoofed Peripheral class (0x0500) + HFP-AG (0x111f).
+        let spoofed = BtDevice {
+            class: 0x0500,
+            ..bt_device(
+                [0x02, 0x11, 0x22, 0x33, 0x44, 0x03],
+                "Odd Headset",
+                key(0x33),
+            )
+        };
+        // Gamepad (Major 0x05, Minor 0x08).
+        let gamepad = BtDevice {
+            class: 0x0508,
+            ..bt_device([0x10, 0x20, 0x30, 0x40, 0x50, 0x60], "Gamepad", key(0x44))
+        };
+        // Negative controls: real Magic Keyboard (0x0540), Magic Trackpad (0x0594),
+        // Magic Mouse (0x0580), and a keyboard whose info lacks Class= (falls back to NVRAM).
+        let kb = bt_keyboard();
+        let trackpad = BtDevice {
+            class: 0x0594,
+            ..bt_device(
+                [0xA0, 0x78, 0x0A, 0x01, 0x02, 0x03],
+                "Magic Trackpad",
+                key(0x55),
+            )
+        };
+        let mouse = bt_mouse();
+        let kb_noclass = BtDevice {
+            class: 0x0540,
+            ..bt_device(
+                [0x20, 0x91, 0x0A, 0x07, 0x08, 0x09],
+                "Fallback Keyboard",
+                key(0x66),
+            )
+        };
+
+        let all = [
+            phone.clone(),
+            headset.clone(),
+            spoofed.clone(),
+            gamepad.clone(),
+            kb.clone(),
+            trackpad.clone(),
+            mouse.clone(),
+            kb_noclass.clone(),
+        ];
+        let (bt, ble) = nvram(&all, &[]);
+        run(&s, &bt, &ble, &FakeBluez::default());
+
+        // Simulate BlueZ having resolved SDP records and written full Services / 24-bit Class.
+        let write_info = |mac: &Mac, body: &str| {
+            fs::write(s.info(mac), body).unwrap();
+            store_records(&s, mac);
+        };
+        write_info(
+            &phone.mac,
+            "[General]\nName=Test Phone\nClass=0x5a020c\nSupportedTechnologies=BR/EDR;\n\
+             Services=0000110a-0000-1000-8000-00805f9b34fb;0000111f-0000-1000-8000-00805f9b34fb;\
+             00001124-0000-1000-8000-00805f9b34fb;00001200-0000-1000-8000-00805f9b34fb;\n\n\
+             [LinkKey]\nKey=00\n",
+        );
+        write_info(
+            &headset.mac,
+            "[General]\nName=Test Headset\nClass=0x240404\nSupportedTechnologies=BR/EDR;\n\
+             Services=0000110b-0000-1000-8000-00805f9b34fb;0000111e-0000-1000-8000-00805f9b34fb;\
+             00001124-0000-1000-8000-00805f9b34fb;\n\n[LinkKey]\nKey=00\n",
+        );
+        write_info(
+            &spoofed.mac,
+            "[General]\nName=Odd Headset\nClass=0x000500\nSupportedTechnologies=BR/EDR;\n\
+             Services=0000111f-0000-1000-8000-00805f9b34fb;00001124-0000-1000-8000-00805f9b34fb;\n\n\
+             [LinkKey]\nKey=00\n",
+        );
+        store_records(&s, &gamepad.mac);
+        store_records(&s, &kb.mac);
+        store_records(&s, &trackpad.mac);
+        store_records(&s, &mouse.mac);
+        write_info(
+            &kb_noclass.mac,
+            "[General]\nName=Fallback Keyboard\nSupportedTechnologies=BR/EDR;\n\
+             Services=00001124-0000-1000-8000-00805f9b34fb;00001200-0000-1000-8000-00805f9b34fb;\n\n\
+             [LinkKey]\nKey=00\n",
+        );
+
+        assert_eq!(
+            hid_ready(&s.0, &bt),
+            vec![kb.mac, trackpad.mac, mouse.mac, kb_noclass.mac]
+        );
+
+        // When only non-input devices are present, connect() does nothing at all.
+        let (bt_only_non_input, _) = nvram(&[phone, headset, spoofed, gamepad], &[]);
+        let bluez = FakeBluez::default();
+        connect(&s.0, &bt_only_non_input, &bluez).unwrap();
+        assert!(bluez.log.borrow().is_empty());
+    }
+
+    /// When NVRAM has class 0, BlueZ's discovered `Class=` in `info` decides.
+    #[test]
+    fn hid_ready_uses_bluez_class_when_nvram_class_is_zero() {
+        let s = Scratch::new("zeronvramclass");
+        let phone = BtDevice {
+            class: 0,
+            ..bt_device([0x02, 0x11, 0x22, 0x00, 0x00, 0x01], "Phone", key(0x71))
+        };
+        let kb = BtDevice {
+            class: 0,
+            ..bt_device([0x20, 0x91, 0x0A, 0x00, 0x00, 0x02], "Keyboard", key(0x72))
+        };
+        let (bt, ble) = nvram(&[phone.clone(), kb.clone()], &[]);
+        run(&s, &bt, &ble, &FakeBluez::default());
+
+        fs::write(
+            s.info(&phone.mac),
+            "[General]\nName=Phone\nClass=0x5a020c\n\
+             Services=00001124-0000-1000-8000-00805f9b34fb;\n\n[LinkKey]\nKey=00\n",
+        )
+        .unwrap();
+        fs::write(
+            s.info(&kb.mac),
+            "[General]\nName=Keyboard\nClass=0x002540\n\
+             Services=00001124-0000-1000-8000-00805f9b34fb;\n\n[LinkKey]\nKey=00\n",
+        )
+        .unwrap();
+        store_records(&s, &phone.mac);
+        store_records(&s, &kb.mac);
+
+        assert_eq!(hid_ready(&s.0, &bt), vec![kb.mac]);
     }
 
     #[test]

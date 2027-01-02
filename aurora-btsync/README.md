@@ -79,12 +79,14 @@ records, so after the first time it exits at once.
 macOS connects its keyboard and trackpad when it starts, so they work at
 the login screen. BlueZ does not: it only reconnects a HID device after the
 link drops, and only when the device's HID record says it accepts that.
-`connect` asks bluetoothd to connect each BR/EDR device from NVRAM that it
-knows as an input device (its `info` lists the HID service and its SDP
-records are cached), in rounds for about a minute (pauses of 2, 4, 8, 15,
-15 and 15 seconds), until the device is connected, by `connect` or by
-itself. A device that is off, asleep or connected to another host does not
-answer the page; that is not an error, and the device connects by itself
-when it wakes. A device without its records is never paged (that is
-`resolve`'s job, see above). LE input devices need nothing: bluetoothd
-reconnects those itself.
+`connect` asks bluetoothd to connect each BR/EDR desktop input device from
+NVRAM (Peripheral keyboard/pointing class, HID service without audio or
+telephony profiles, and cached SDP records), after a 2-second settle pause
+so waking HID devices can finish their own inbound reconnect first. A device
+that fails to answer two BR/EDR page attempts (`br-connection-page-timeout`)
+is left to connect by itself when it wakes instead of being paged for the
+full minute, so off or out-of-range devices do not contend with active BLE
+peripherals; transient local errors still retry across the backoff schedule
+(pauses of 2, 2, 4, 8, 15, 15 and 15 seconds). A device without its records
+is never paged (that is `resolve`'s job, see above). LE input devices need
+nothing: bluetoothd reconnects those itself.
