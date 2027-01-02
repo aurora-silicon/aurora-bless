@@ -98,6 +98,7 @@ fn old_profiles_get_the_lower_priority_when_nvram_has_no_networks() {
     s.sync();
     let t = fs::read_to_string(s.profile()).unwrap();
     assert!(t.contains("type=wifi\nautoconnect-priority=-10\n\n[wifi]"), "{t}");
+    assert_eq!(fs::metadata(s.0.join("state")).unwrap().permissions().mode() & 0o777, 0o700);
 }
 
 #[test]
@@ -130,8 +131,12 @@ fn a_password_corrected_on_linux_stays_until_macos_has_a_new_one() {
     s.assert_password("newer-made-up");
     // The record is private and does not hold the password.
     let record = s.0.join("state/imported-keys");
+    assert_eq!(fs::metadata(s.0.join("state")).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(fs::metadata(&record).unwrap().permissions().mode() & 0o777, 0o600);
-    assert!(!fs::read_to_string(&record).unwrap().contains("made-up"));
+    let content = fs::read_to_string(&record).unwrap();
+    assert!(!content.contains("made-up"));
+    let (_, fp) = content.trim().split_once(' ').unwrap();
+    assert_eq!(fp.len(), 64, "expected SHA-256 fingerprint, got {fp}");
 }
 
 #[test]
@@ -204,4 +209,99 @@ fn a_record_that_cannot_be_read_leaves_the_profiles_alone() {
     assert_eq!(fs::read_to_string(s.profile()).unwrap(), OLD_PROFILE);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("state/priorities-added: "), "{err}");
+}
+
+#[test]
+fn unreadable_or_corrupt_imported_keys_fails_closed_without_clobbering() {
+    let s = Scratch::new("corrupt-keys");
+    s.save_in_macos("old-made-up");
+    s.sync();
+    s.correct_on_linux("old-made-up", "router-made-up");
+
+    let record = s.0.join("state/imported-keys");
+    for bad in [&b"\xff\xfe"[..], &b"corrupt\n"[..]] {
+        fs::write(&record, bad).unwrap();
+        let out = s.sync();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("state/imported-keys: "), "{err}");
+        s.assert_password("router-made-up");
+        assert_eq!(fs::read(&record).unwrap(), bad);
+    }
+}
+
+#[test]
+fn switching_current_network_updates_priority_while_keeping_corrected_password() {
+    let s = Scratch::new("switch-current");
+    let make_rec = |ssid: &[u8], key: &str| {
+        let mut rec = vec![0u8; 0xc0];
+        rec[0x08] = 4;
+        rec[0x0c] = ssid.len() as u8;
+        rec[0x10..0x10 + ssid.len()].copy_from_slice(ssid);
+        rec[0x58..0x58 + key.len()].copy_from_slice(key.as_bytes());
+        rec[0x9c] = key.len() as u8;
+        rec
+    };
+    let write_nvram = |current: (&[u8], &str), preferred: &[(&[u8], &str)]| {
+        let image = empty_v3_image();
+        let mut nv = apple_nvram::nvram_parse(&image).unwrap();
+        nv.active_part_mut().insert_variable(
+            b"current-network",
+            make_rec(current.0, current.1).into(),
+            apple_nvram::VarType::System,
+        );
+        let mut pref_bytes = Vec::new();
+        for (ssid, key) in preferred {
+            pref_bytes.extend_from_slice(&make_rec(ssid, key));
+        }
+        nv.active_part_mut().insert_variable(
+            b"preferred-networks",
+            pref_bytes.into(),
+            apple_nvram::VarType::System,
+        );
+        fs::write(s.0.join("nvram.bin"), nv.serialize().unwrap()).unwrap();
+    };
+
+    write_nvram(
+        (b"Cafe", "cafe-old"),
+        &[(b"Cafe", "cafe-old"), (b"Home", "home-old")],
+    );
+    s.sync();
+    let home_profile = s.0.join("connections/aurora-macos-486f6d65.nmconnection");
+    let home_text = fs::read_to_string(&home_profile).unwrap();
+    assert!(
+        home_text.contains("autoconnect-priority=-10\n"),
+        "{home_text}"
+    );
+    fs::write(
+        &home_profile,
+        home_text.replace("psk=home-old\n", "psk=home-linux\n"),
+    )
+    .unwrap();
+
+    // macOS switches current-network to Home; keys in NVRAM stay unchanged.
+    write_nvram(
+        (b"Home", "home-old"),
+        &[(b"Cafe", "cafe-old"), (b"Home", "home-old")],
+    );
+    s.sync();
+
+    let home_after = fs::read_to_string(&home_profile).unwrap();
+    assert!(
+        home_after.contains("autoconnect-priority=-5\n"),
+        "{home_after}"
+    );
+    assert!(home_after.contains("psk=home-linux\n"), "{home_after}");
+    let cafe_after = fs::read_to_string(s.profile()).unwrap();
+    assert!(
+        cafe_after.contains("autoconnect-priority=-10\n"),
+        "{cafe_after}"
+    );
+    assert_eq!(
+        fs::metadata(s.0.join("state"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
 }
