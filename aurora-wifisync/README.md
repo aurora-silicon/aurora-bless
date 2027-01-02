@@ -42,6 +42,14 @@ it to reload.
   the profile on Linux (kept in the keyring or asked for every time), it is
   not written back. Networks removed in macOS are not removed on Linux.
 - Keys are never printed or logged.
+- A key counts as new when it differs from the one last imported, so a
+  password corrected on Linux stays until macOS has another one (non-key
+  updates such as the `current-network` priority still apply).
+  `/var/lib/aurora-wifisync/imported-keys` (mode 0600 in a mode 0700
+  directory) holds a SHA-256 fingerprint of each imported key. The first
+  sync with a version that keeps this record still takes the key from macOS;
+  if the record exists but cannot be read, sync leaves the profiles and
+  record alone.
 
 ## The NVRAM records
 
